@@ -334,6 +334,7 @@ class Magi2BaseModel(BaseTransformerModel):
             pin_cpu=self.pin_cpu_weights,
             pin_expert_down_blocks=self.config.get("pin_expert_down_blocks", 0),
             max_workers=int(self.config.get("load_workers", 8)),
+            moe_backend=self.config.get("magi2_moe_backend", "native"),
         ):
             if uname == "pre_adapter":
                 self.pre_weight.load(unit_dict)

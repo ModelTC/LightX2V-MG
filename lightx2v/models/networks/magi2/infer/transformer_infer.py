@@ -9,8 +9,10 @@ from functools import partial
 import torch
 import torch.distributed as dist
 from loguru import logger
+from torch.utils.weak import WeakTensorKeyDictionary
 
 from lightx2v.common.transformer_infer.transformer_infer import BaseTransformerInfer
+from lightx2v.models.networks.magi2._stage_timer import stage_timer
 from lightx2v.models.networks.magi2.arch_config import (
     Magi2ArchConfig,
     Magi2PreviewArchConfig,
@@ -22,6 +24,7 @@ from lightx2v.models.networks.magi2.infer.module_io import (
     Magi2RefinerPreInferOut,
 )
 from lightx2v.models.networks.magi2.kernels import (
+    cached_modality_runs,
     get_gate_bf16x3,
     get_magi2_sage_attn2,
     get_magi2_sage_attn2_sparse,
@@ -38,6 +41,12 @@ from lightx2v.models.networks.magi2.kernels import (
     register_process_group,
     split_modality_ids,
     swiglu7_interleaved,
+)
+from lightx2v.models.networks.magi2.mindie_fused_mhmoe import (
+    MINDIE_FUSED_BF16_MOE_BACKEND,
+    MINDIE_FUSED_W8A8_MOE_BACKEND,
+    MINDIE_MOE_BACKENDS,
+    fused_mhmoe_forward,
 )
 from lightx2v.models.networks.magi2.weights.common import (
     Magi2DenseMLPWeights,
@@ -61,6 +70,10 @@ def _is_plain_bf16_mm(mm_w) -> bool:
     return not getattr(mm_w, "has_lora_branch", False) and hasattr(mm_w, "weight") and mm_w.weight is not None and mm_w.weight.dtype == torch.bfloat16
 
 
+# modality_ids tensor (created per request in pre_infer) -> (video, audio, text) token counts
+_MINDIE_MODALITY_GROUPS_CACHE = WeakTensorKeyDictionary()
+
+
 class _Magi2BaseTransformerInfer(BaseTransformerInfer):
     """Shared family-level torch.compile and Dense/MoE MLP execution for MAGI-2 DiTs."""
 
@@ -81,6 +94,8 @@ class _Magi2BaseTransformerInfer(BaseTransformerInfer):
         self.sp_size = 1 if sp_group is None else dist.get_world_size(sp_group)
         self.sp_rank = 0 if sp_group is None else dist.get_rank(sp_group)
         self.ep_size = 1 if ep_group is None else dist.get_world_size(ep_group)
+        self.ep_rank = 0 if ep_group is None else dist.get_rank(ep_group)
+        self.moe_backend = config.get("magi2_moe_backend", "native")
         self.overlap_ep = bool((config.get("parallel") or {}).get("overlap_ep", True))
         self.ep_chunk_size = (config.get("parallel") or {}).get("ep_chunk_size")
         self.ep_quant_scheme = (config.get("parallel") or {}).get("ep_quant_scheme")
@@ -155,6 +170,8 @@ class _Magi2BaseTransformerInfer(BaseTransformerInfer):
         pre_normed: bool = False,
     ) -> torch.Tensor:
         h = x if pre_normed else apply_modality_rms_norm(x, mlp_w.pre_norm.weight, num_modality=mlp_w.num_modality, modality_ids=modality_ids, eps=mlp_w.pre_norm.eps)
+        if getattr(mlp_w, "moe_backend", "native") in MINDIE_MOE_BACKENDS:
+            return self._infer_mindie_moe_mlp(mlp_w, h, modality_ids)
         arch = self.arch
         moe = mlp_w.moe_mlp
         local_num_heads = arch.moe_num_heads // self.ep_size
@@ -304,6 +321,105 @@ class _Magi2BaseTransformerInfer(BaseTransformerInfer):
         routed_full = recv_undisp.transpose(0, 1).contiguous().view(num_tokens, moe_hidden)
         return mlp_w.merge_linear.apply(routed_full) + agnostic + per_mod
 
+    def _modality_group_sizes(self, modality_ids: torch.Tensor) -> tuple[int, int, int]:
+        """Return (video, audio, text) local token counts for MindIE's contiguous shared-expert groups.
+
+        MindIE-SD's shared/modality expert kernel processes each modality as one
+        contiguous row block in modality order, so token order must be grouped
+        (video block, audio block, text block).  Packing guarantees this for t2av;
+        multimodal references that interleave modalities are rejected explicitly.
+        """
+        cached = _MINDIE_MODALITY_GROUPS_CACHE.get(modality_ids)
+        if cached is not None:
+            return cached
+        counts = [0, 0, 0]
+        seen: list[int] = []
+        for _, count, modality in cached_modality_runs(modality_ids):
+            if modality < 0 or modality >= 3:
+                raise ValueError(f"unsupported modality id {modality} in modality_ids")
+            if seen and seen[-1] == modality:
+                raise RuntimeError("cached_modality_runs returned adjacent equal modalities")
+            if modality in seen:
+                raise ValueError(f"mindie_fused MoE requires modality_ids grouped as contiguous video/audio/text blocks; got modality runs {cached_modality_runs(modality_ids)}")
+            seen.append(modality)
+            counts[modality] = count
+        groups = (counts[0], counts[1], counts[2])
+        if sum(groups) != modality_ids.numel():
+            raise RuntimeError(f"modality group sizes {groups} do not sum to token count {modality_ids.numel()}")
+        _MINDIE_MODALITY_GROUPS_CACHE[modality_ids] = groups
+        return groups
+
+    def _infer_mindie_moe_mlp(self, mlp_w: Magi2MoEMLPWeights, h: torch.Tensor, modality_ids: torch.Tensor) -> torch.Tensor:
+        """Run one official MAGI-2 MoE block through MindIE-SD ``fused_mhmoe`` (Ascend NPU)."""
+        arch = self.arch
+        if arch.moe_num_heads % self.ep_size:
+            raise ValueError(f"moe_num_heads ({arch.moe_num_heads}) must be divisible by ep_size ({self.ep_size})")
+        moe_head_dim = arch.split_merge_dim // arch.moe_num_heads
+        groups = self._modality_group_sizes(modality_ids)
+        moe = mlp_w.mindie
+        router = mlp_w.mindie_router
+        # ``Default`` MMWeight stores ``weight`` as the transposed [in, out] view; MindIE needs
+        # the original checkpoint layout [out, in] (contiguous), i.e. the transpose of the view.
+        split_w = mlp_w.split_linear._get_actual_weight().t().contiguous()
+        merge_w = mlp_w.merge_linear._get_actual_weight().t().contiguous()
+        backend = getattr(mlp_w, "moe_backend", "")
+        is_bf16 = backend == MINDIE_FUSED_BF16_MOE_BACKEND
+        moe_precision = "bf16" if is_bf16 else ("w8a8" if backend == MINDIE_FUSED_W8A8_MOE_BACKEND else "mixed")
+        if is_bf16:
+            w_gate = moe.w_gate_weight.tensor
+            w_gate_scale = None
+            w_up = moe.w_up_weight.tensor
+            w_up_scale = None
+            w_down = moe.w_down_weight.tensor
+            w_down_scale = None
+            w_shared_fc1 = moe.w_shared_fc1.tensor
+            w_shared_fc1_scale = None
+            w_shared_fc2 = moe.w_shared_fc2.tensor
+            w_shared_fc2_scale = None
+        else:
+            w_gate = moe.w_gate_weight.tensor
+            w_gate_scale = moe.w_gate_weight_scale.tensor
+            w_up = moe.w_up_weight.tensor
+            w_up_scale = moe.w_up_weight_scale.tensor
+            w_down = moe.w_down_weight.tensor
+            w_down_scale = moe.w_down_weight_scale.tensor
+            w_shared_fc1 = moe.w_shared_fc1.tensor
+            w_shared_fc1_scale = moe.w_shared_fc1_scale.tensor
+            w_shared_fc2 = moe.w_shared_fc2.tensor
+            w_shared_fc2_scale = moe.w_shared_fc2_scale.tensor
+        return fused_mhmoe_forward(
+            h.contiguous(),
+            split_weight=split_w,
+            merge_weight=merge_w,
+            router_weight=router.router_gate.tensor,
+            expert_bias=router.router_expert_bias.tensor,
+            w_gate=w_gate,
+            w_gate_scale=w_gate_scale,
+            w_up=w_up,
+            w_up_scale=w_up_scale,
+            w_down=w_down,
+            w_down_scale=w_down_scale,
+            w_shared_fc1=w_shared_fc1,
+            w_shared_fc1_scale=w_shared_fc1_scale,
+            w_shared_fc2=w_shared_fc2,
+            w_shared_fc2_scale=w_shared_fc2_scale,
+            num_heads=arch.moe_num_heads,
+            head_dim=moe_head_dim,
+            num_experts=arch.moe_num_experts,
+            top_k=arch.moe_top_k,
+            intermediate_size=arch.moe_expert_intermediate_size,
+            hidden_size=arch.hidden_size,
+            route_scale=arch.moe_route_scale,
+            route_norm=arch.moe_route_norm,
+            score_func=arch.moe_score_func,
+            modality_group_sizes=groups,
+            ep_group_key=self.ep_group_key,
+            ep_world_size=self.ep_size,
+            ep_rank=self.ep_rank,
+            layer_idx=getattr(mlp_w, "layer_idx", -1),
+            moe_precision=moe_precision,
+        )
+
     def infer(self, block_weights, pre_infer_out):
         return self.infer_func(block_weights, pre_infer_out)
 
@@ -324,7 +440,17 @@ class Magi2TransformerInfer(_Magi2BaseTransformerInfer):
         divisors = config.get("nvfp4_attn_scale_divisors")
         self.scale_candidates = 127 if divisors is None else sum(1 << int(2 * (d - 4)) for d in divisors)
         self.seq_p_quant_scheme = (config.get("parallel") or {}).get("seq_p_quant_scheme")
-        self.attn_type = config.get("attn_type", "flash_attn3")
+        attn_type = config.get("attn_type", "flash_attn3")
+        if attn_type in ("rainfusion", "rainfusion_attn", "mindie_rainfusion", "rf_v3"):
+            attn_type = "rainfusion"
+        self.attn_type = attn_type
+        # MindIE-SD RainFusion (rf_v3) block-sparse attention controls.
+        rf_setting = config.get("rainfusion_attn_setting") or {}
+        self.rf_sparsity = float(rf_setting.get("sparsity", 0.8))
+        self.rf_precision = str(rf_setting.get("precision", "bf16")).lower()
+        self.rf_inner_precise = int(rf_setting.get("inner_precise", 4))
+        self.rf_block_size = int(rf_setting.get("pool_size", 128))
+        self.rf_protect_first_frame = bool(rf_setting.get("protect_first_frame", True))
         # Keep slot warmup and graph replay on the same implementation. Triton
         # backend negotiation and wave calibration require host synchronization.
         if self.attn_type == "sage_attn2_triton" and (config.get("magi2_slot_graph") or config.get("compile_options", {}).get("triton.cudagraphs")):
@@ -366,7 +492,7 @@ class Magi2TransformerInfer(_Magi2BaseTransformerInfer):
                 self._chunk_size = chunk
                 self._chunk_views = split_modality_ids(ids, chunk)
             views = self._chunk_views
-        return pre.rope, ids, pre.used_tokens, pre.sparse_blocks, views
+        return pre.rope, ids, pre.used_tokens, pre.video_grid, pre.sparse_blocks, views
 
     def _mix(self, streams, block_out, post, res):
         args = streams, block_out, post, res, self.mhc_sinkhorn_iters, self.mhc_eps
@@ -381,37 +507,50 @@ class Magi2TransformerInfer(_Magi2BaseTransformerInfer):
         rope: torch.Tensor,
         modality_ids: torch.Tensor,
         used_tokens: int,
+        video_grid: tuple[int, int, int] | None = None,
         sparse_blocks: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        qkv = attn_w.linear_qkv.apply(x, modality_ids)
-        gate = attn_w.linear_g.apply(x, modality_ids)
+        with stage_timer("attn_qkvg"):
+            qkv = attn_w.linear_qkv.apply(x, modality_ids)
+            gate = attn_w.linear_g.apply(x, modality_ids)
         sinks_t = attn_w.sinks.tensor.squeeze(0) if attn_w.sinks.tensor.ndim == 2 and attn_w.sinks.tensor.shape[0] == 1 else attn_w.sinks.tensor
         sinks_local = sinks_t[..., self._sink_start : self._sink_end].contiguous()
-        out = magi2_sink_attn_qkv_op(
-            qkv,
-            gate,
-            attn_w.q_norm.weight,
-            attn_w.k_norm.weight,
-            rope,
-            modality_ids,
-            sinks_local,
-            used_tokens,
-            attn_w.num_modality,
-            self.num_heads,
-            self.num_kv_heads,
-            self.head_dim,
-            attn_w.q_norm.eps,
-            self.softmax_scale,
-            self.sp_group_key,
-            self.attn_type,
-            self.seq_p_quant_scheme,
-            self.sp_head_chunk,
-            self.scale_candidates,
-            self.sage2_load_balance,
-            self.sage2_sparsity,
-            sparse_blocks,
-        )
-        return attn_w.linear_proj.apply(out, modality_ids)
+        grid_t, grid_h, grid_w = (int(video_grid[0]), int(video_grid[1]), int(video_grid[2])) if video_grid else (0, 0, 0)
+        with stage_timer("attn_core"):
+            out = magi2_sink_attn_qkv_op(
+                qkv,
+                gate,
+                attn_w.q_norm.weight,
+                attn_w.k_norm.weight,
+                rope,
+                modality_ids,
+                sinks_local,
+                used_tokens,
+                attn_w.num_modality,
+                self.num_heads,
+                self.num_kv_heads,
+                self.head_dim,
+                attn_w.q_norm.eps,
+                self.softmax_scale,
+                self.sp_group_key,
+                self.attn_type,
+                self.seq_p_quant_scheme,
+                self.sp_head_chunk,
+                self.scale_candidates,
+                self.sage2_load_balance,
+                self.sage2_sparsity,
+                sparse_blocks,
+                self.rf_sparsity,
+                self.rf_precision,
+                self.rf_inner_precise,
+                self.rf_block_size,
+                grid_t,
+                grid_h,
+                grid_w,
+                self.rf_protect_first_frame,
+            )
+        with stage_timer("attn_proj"):
+            return attn_w.linear_proj.apply(out, modality_ids)
 
     def infer_block(
         self,
@@ -420,6 +559,7 @@ class Magi2TransformerInfer(_Magi2BaseTransformerInfer):
         rope: torch.Tensor,
         modality_ids: torch.Tensor,
         used_tokens: int,
+        video_grid: tuple[int, int, int] | None = None,
         sparse_blocks: torch.Tensor | None = None,
         modality_chunks: tuple[torch.Tensor, ...] | None = None,
     ) -> torch.Tensor:
@@ -434,7 +574,7 @@ class Magi2TransformerInfer(_Magi2BaseTransformerInfer):
             block.num_modality,
             block.attention.num_modality,
         )
-        attn_out = self._infer_attention(block.attention, attn_in, rope, modality_ids, used_tokens, sparse_blocks)
+        attn_out = self._infer_attention(block.attention, attn_in, rope, modality_ids, used_tokens, video_grid, sparse_blocks)
         streams = self._mix(streams, attn_out, h_post, h_res)
         del attn_in, attn_out
 
@@ -450,13 +590,14 @@ class Magi2TransformerInfer(_Magi2BaseTransformerInfer):
             block.mlp.num_modality,
         )
         project = self._infer_moe_mlp if block.is_moe_layer else self._infer_dense_mlp
-        if modality_chunks is not None:
-            # Token-wise MLPs need no overlap. All SP ranks have the same padded length.
-            for rows, ids in zip(mlp_in.split(self.config["token_chunk_size"]), modality_chunks):
-                rows.copy_(project(block.mlp, rows, ids, pre_normed=True))
-            mlp_out = mlp_in
-        else:
-            mlp_out = project(block.mlp, mlp_in, modality_ids, pre_normed=True)
+        with stage_timer("moe" if block.is_moe_layer else "dense_mlp"):
+            if modality_chunks is not None:
+                # Token-wise MLPs need no overlap. All SP ranks have the same padded length.
+                for rows, ids in zip(mlp_in.split(self.config["token_chunk_size"]), modality_chunks):
+                    rows.copy_(project(block.mlp, rows, ids, pre_normed=True))
+                mlp_out = mlp_in
+            else:
+                mlp_out = project(block.mlp, mlp_in, modality_ids, pre_normed=True)
         return self._mix(streams, mlp_out, h_post, h_res)
 
     @torch.no_grad()

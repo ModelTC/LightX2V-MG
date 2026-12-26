@@ -565,8 +565,23 @@ def stream_magi2_units(
     pin_cpu: bool = True,
     pin_expert_down_blocks: int = 0,
     max_workers: int = 8,
+    moe_backend: str = "native",
 ) -> Iterator[tuple[str, dict[str, torch.Tensor] | _UnpinnedCPUWeightMap]]:
-    """Stream checkpoint unit-by-unit (pre_adapter, blocks.0..N-1, post_adapter) for WeightModule.load()."""
+    """Stream checkpoint unit-by-unit (pre_adapter, blocks.0..N-1, post_adapter) for WeightModule.load().
+
+    ``moe_backend="mindie_fused"`` (official mode only) converts the raw BF16
+    MoE tensors of each MoE block into the packed MXFP4/MXFP8 layout expected
+    by MindIE-SD ``fused_mhmoe`` (``blocks.N.mlp.mindie.*``) while streaming.
+    ``moe_backend="mindie_fused_w8a8"`` converts every routed and shared/modality
+    MoE tensor to OCP MXFP8 instead (all-W8A8 ``local_moe_ffn_w8a8`` path).
+    ``moe_backend="mindie_fused_bf16"`` keeps BF16 and emits the MindIE d512
+    BF16 kernel layout instead (transposed routed weights + stacked shared).
+    Quantization logic lives entirely in LightX2V.
+    """
+    if moe_backend not in ("native", "mindie_fused", "mindie_fused_w8a8", "mindie_fused_bf16"):
+        raise ValueError(f"Unsupported MAGI-2 moe_backend: {moe_backend!r}")
+    if moe_backend != "native" and mode != "official":
+        raise ValueError("magi2_moe_backend='mindie_fused*' is only supported with the official MAGI-2 loader")
     if mode == "official":
         key_fn = map_official_key
         is_fp32_fn = is_official_fp32_key
@@ -602,7 +617,23 @@ def stream_magi2_units(
         streamed = [i for i in arch_config.moe_layers if not resident_block_indices or i not in resident_block_indices]
         pinned_down = {streamed[i] for i in uniform_resident_indices(len(streamed), pin_expert_down_blocks)}
     mm_set = set(arch_config.mm_layers)
+    moe_set = set(getattr(arch_config, "moe_layers", ()))
     num_modality = arch_config.num_modality
+    if moe_backend != "native":
+        from lightx2v.models.networks.magi2.mindie_fused_mhmoe import (
+            prepare_mindie_bf16_moe_unit,
+            quantize_mindie_moe_unit,
+            quantize_mindie_w8a8_moe_unit,
+            validate_mindie_official_arch,
+        )
+
+        validate_mindie_official_arch(arch_config)
+        mindie_moe_head_dim = arch_config.split_merge_dim // arch_config.moe_num_heads
+        logger.info(
+            f"[magi2] mindie MoE backend ({moe_backend}): preparing local BF16 MoE shard while streaming from "
+            f"{checkpoint_dir} (ep_rank={shard.ep_rank}, "
+            f"local_rows={None if shard.row_range is None else shard.row_range[1] - shard.row_range[0]})"
+        )
     unit_names = sorted(units, key=unit_sort_key)
     total_units = len(unit_names)
     t_start = time.perf_counter()
@@ -635,6 +666,24 @@ def stream_magi2_units(
 
             if mode == "preview":
                 raw = _relayout_preview_experts(raw)
+
+            # MindIE fused MoE: consume the raw BF16 MoE tensors of MoE blocks and
+            # produce packed MXFP4/MXFP8 uint8 tensors (CPU quantization, then moved).
+            packed_unit: dict[str, torch.Tensor] = {}
+            if block_idx is not None and block_idx in moe_set and moe_backend != "native":
+                prepare_kwargs = dict(
+                    prefix=f"blocks.{block_idx}.mlp",
+                    hidden_size=arch_config.hidden_size,
+                    moe_head_dim=mindie_moe_head_dim,
+                    intermediate_size=arch_config.moe_expert_intermediate_size,
+                    num_modality=num_modality,
+                )
+                if moe_backend == "mindie_fused":
+                    packed_unit = quantize_mindie_moe_unit(raw, **prepare_kwargs)
+                elif moe_backend == "mindie_fused_w8a8":
+                    packed_unit = quantize_mindie_w8a8_moe_unit(raw, **prepare_kwargs)
+                else:
+                    packed_unit = prepare_mindie_bf16_moe_unit(raw, **prepare_kwargs)
 
             unit_dict: dict[str, torch.Tensor] = {}
             for name in list(raw.keys()):
@@ -669,6 +718,9 @@ def stream_magi2_units(
 
                 unit_dict[name] = tensor.to(device=unit_device, dtype=dtype)
             del raw
+            for name, tensor in packed_unit.items():
+                unit_dict[name] = tensor if unit_device.type == "cpu" else tensor.to(device=unit_device)
+            del packed_unit
 
             if unit_device.type == "cpu" and not pin_cpu:
                 yield uname, _UnpinnedCPUWeightMap(unit_dict)

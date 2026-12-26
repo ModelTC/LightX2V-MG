@@ -48,6 +48,10 @@ class Magi2OfficialAttentionWeights(WeightModule):
         super().__init__()
         self.num_modality = num_modality
         qkv_out = (arch.num_attention_heads + 2 * arch.num_query_groups) * arch.head_dim
+        # Optional QKV/O projection quantization override (e.g. "mxfp8-npu" W8A8
+        # for linear_qkv / linear_proj) without changing the rest of the DiT.
+        attn_quant_scheme = config.get("attn_quant_scheme")
+        qkvo_config = dict(config, dit_quant_scheme=attn_quant_scheme) if attn_quant_scheme else config
 
         self.add_module("pre_norm", make_fp32_rms_weight(f"{prefix}.pre_norm.weight", create_cuda_buffer=create_cuda_buffer))
         self.add_module("q_norm", make_fp32_rms_weight(f"{prefix}.q_norm.weight", create_cuda_buffer=create_cuda_buffer))
@@ -56,7 +60,7 @@ class Magi2OfficialAttentionWeights(WeightModule):
         self.add_module(
             "linear_qkv",
             Magi2ModalityLinearWeights(
-                config,
+                qkvo_config,
                 f"{prefix}.linear_qkv.weight",
                 out_features=qkv_out,
                 num_modality=num_modality,
@@ -77,7 +81,7 @@ class Magi2OfficialAttentionWeights(WeightModule):
         self.add_module(
             "linear_proj",
             Magi2ModalityLinearWeights(
-                config,
+                qkvo_config,
                 f"{prefix}.linear_proj.weight",
                 out_features=arch.hidden_size,
                 num_modality=num_modality,
@@ -129,6 +133,8 @@ class Magi2BlockWeights(WeightModule):
                     shared_inter=arch.moe_shared_expert_intermediate_size,
                     modality_inter=arch.moe_modality_expert_intermediate_size,
                     create_cuda_buffer=create_cuda_buffer,
+                    moe_backend=config.get("magi2_moe_backend", "native"),
+                    layer_idx=layer_idx,
                 ),
             )
         else:

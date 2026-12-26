@@ -47,6 +47,55 @@ def _normalize_quant_scheme(scheme: str | None) -> str | None:
     return "fp8-triton" if scheme == "fp8-sgl" else scheme
 
 
+_RAINFUSION_DEFAULTS = {
+    "pool_size": 128,
+    "sparsity": 0.8,
+    "precision": "bf16",
+    "inner_precise": 4,
+    "bsa_backend": "cann",
+    "protect_first_frame": True,
+}
+
+
+def _validate_rainfusion_setting(setting: dict | None) -> dict:
+    """Validate/complete MAGI-2 RainFusion (MindIE-SD rf_v3) attention settings."""
+    if setting is None:
+        setting = {}
+    if not isinstance(setting, dict):
+        raise ValueError("MAGI-2 rainfusion_attn_setting must be a JSON object")
+    unknown = sorted(set(setting) - set(_RAINFUSION_DEFAULTS))
+    if unknown:
+        raise ValueError(f"Unsupported rainfusion_attn_setting key(s) {unknown}; allowed: {sorted(_RAINFUSION_DEFAULTS)}")
+    out = dict(_RAINFUSION_DEFAULTS)
+    out.update(setting)
+    if out["pool_size"] != 128:
+        raise ValueError(f"rainfusion_attn_setting.pool_size supports 128 only, got {out['pool_size']!r}")
+    sparsity = out["sparsity"]
+    if isinstance(sparsity, bool) or not isinstance(sparsity, (int, float)) or not 0.0 <= float(sparsity) < 1.0:
+        raise ValueError(f"rainfusion_attn_setting.sparsity must be a number in [0, 1), got {sparsity!r}")
+    out["sparsity"] = float(sparsity)
+    precision = out["precision"]
+    if not isinstance(precision, str) or precision.lower() not in ("bf16", "fp16", "fp8", "mix"):
+        raise ValueError(
+            "rainfusion_attn_setting.precision must be 'bf16', 'fp16', 'fp8' "
+            "(8-bit QKV attention kernel via MindIE-SD RF-v3 BSA) or 'mix' "
+            "(EQBSA QMode1: per-block INT8 Q/K + per-channel FP8 V with fused "
+            "learnable_sink); 'mxfp8'/'mxfp4' are not available in this integration, got "
+            f"{precision!r}"
+        )
+    out["precision"] = precision.lower()
+    if out["inner_precise"] != 4 or isinstance(out["inner_precise"], bool):
+        raise ValueError(f"rainfusion_attn_setting.inner_precise must be 4 on Ascend A5 (rf_v3), got {out['inner_precise']!r}")
+    if out["precision"] == "mix":
+        if out["bsa_backend"] != "eagle":
+            raise ValueError("rainfusion_attn_setting.bsa_backend must be 'eagle' when precision is 'mix' (EQBSA)")
+    elif out["bsa_backend"] != "cann":
+        raise ValueError("rainfusion_attn_setting.bsa_backend must be 'cann' unless precision is 'mix' (EQBSA)")
+    if not isinstance(out["protect_first_frame"], bool):
+        raise ValueError("rainfusion_attn_setting.protect_first_frame must be a boolean")
+    return out
+
+
 def load_config(deployment_config: dict) -> dict:
     import torch.distributed as dist
 
@@ -58,6 +107,7 @@ def load_config(deployment_config: dict) -> dict:
 
     config = {
         "model_cls": "magi2",
+        "magi2_moe_backend": "native",
         "attn_type": "flash_attn3",
         "sage2_load_balance": True,
         "use_turbo_vae": True,
@@ -99,9 +149,42 @@ def load_config(deployment_config: dict) -> dict:
         if config.get("compile_options", {}).get("triton.cudagraphs"):
             raise ValueError("Disable Inductor CUDA graphs when capturing MAGI-2 offload slots")
         config["use_cuda_graph"] = True  # Configure NCCL graph support before group initialization.
-    attention_backends = ("flash_attn3", "sage_attn2", "sage_attn2_triton", "sage_attn2_sparse", "flashinfer_nvfp4")
+    attention_backends = ("flash_attn3", "sage_attn2", "sage_attn2_triton", "sage_attn2_sparse", "flashinfer_nvfp4", "rainfusion")
+    attn_aliases = {
+        "rainfusion_attn": "rainfusion",
+        "mindie_rainfusion": "rainfusion",
+        "rf_v3": "rainfusion",
+    }
+    raw_attn_type = config["attn_type"]
+    if isinstance(raw_attn_type, str):
+        raw_attn_type = attn_aliases.get(raw_attn_type, raw_attn_type)
+        config["attn_type"] = raw_attn_type
     if config["attn_type"] not in attention_backends:
-        raise ValueError(f"MAGI-2 attn_type must be one of {attention_backends}, got {config['attn_type']!r}")
+        raise ValueError(f"MAGI-2 attn_type must be one of {attention_backends}, got {raw_attn_type!r}")
+
+    if config["attn_type"] == "rainfusion":
+        config["rainfusion_attn_setting"] = _validate_rainfusion_setting(config.get("rainfusion_attn_setting"))
+        if config.get("magi2_slot_graph"):
+            raise ValueError("MAGI-2 attn_type='rainfusion' does not support magi2_slot_graph")
+
+    attn_quant_scheme = config.get("attn_quant_scheme")
+    if attn_quant_scheme is not None and attn_quant_scheme not in ("Default", "mxfp8-npu"):
+        raise ValueError(
+            f"MAGI-2 attn_quant_scheme supports None/'Default' (BF16 QKV/O projections) or 'mxfp8-npu' (online W8A8 MXFP8 QKV/O projections from the BF16 checkpoint), got {attn_quant_scheme!r}"
+        )
+    if attn_quant_scheme == "mxfp8-npu":
+        if config.get("lazy_load", False):
+            raise ValueError("MAGI-2 attn_quant_scheme='mxfp8-npu' requires lazy_load=false")
+        if config.get("cpu_offload", False) and config.get("offload_granularity", "block") != "block":
+            raise ValueError("MAGI-2 attn_quant_scheme='mxfp8-npu' supports only block-granularity CPU offload (offload_granularity='block')")
+    attn_offline_ckpt = config.get("magi2_attn_quant_ckpt")
+    if attn_offline_ckpt is not None:
+        if not isinstance(attn_offline_ckpt, str) or not attn_offline_ckpt.strip():
+            raise ValueError("magi2_attn_quant_ckpt must be a non-empty directory path string or null")
+        if attn_quant_scheme != "mxfp8-npu":
+            raise ValueError("magi2_attn_quant_ckpt (offline msModelSlim MXFP8 attention projections) requires attn_quant_scheme='mxfp8-npu'")
+        if config.get("cpu_offload_block_contiguous", False):
+            raise ValueError("magi2_attn_quant_ckpt does not support cpu_offload_block_contiguous")
 
     if not isinstance(config["sage2_load_balance"], bool):
         raise ValueError("MAGI-2 sage2_load_balance must be a boolean")
@@ -173,6 +256,30 @@ def load_config(deployment_config: dict) -> dict:
             config[f"{component}_quantized"] = True
 
     arch = resolve_magi2_arch_config(config["base_ckpt"], config)
+
+    moe_backend = config.get("magi2_moe_backend", "native")
+    if moe_backend not in ("native", "mindie_fused", "mindie_fused_bf16", "mindie_fused_w8a8"):
+        raise ValueError(f"magi2_moe_backend must be 'native', 'mindie_fused', 'mindie_fused_bf16' or 'mindie_fused_w8a8', got {moe_backend!r}")
+    if moe_backend != "native":
+        from lightx2v.models.networks.magi2.mindie_fused_mhmoe import validate_mindie_official_arch
+
+        validate_mindie_official_arch(arch)
+        if moe_backend == "mindie_fused" and config.get("cpu_offload", False):
+            raise ValueError(f"magi2_moe_backend={moe_backend!r} currently requires cpu_offload=false (MindIE weights stay resident)")
+        if moe_backend in ("mindie_fused_bf16", "mindie_fused_w8a8") and config.get("cpu_offload", False):
+            if config.get("offload_granularity", "block") != "block":
+                raise ValueError(f"magi2_moe_backend={moe_backend!r} cpu_offload requires offload_granularity='block'")
+        if config.get("cpu_offload_block_contiguous", False):
+            raise ValueError(f"magi2_moe_backend={moe_backend!r} does not support cpu_offload_block_contiguous")
+        offline_ckpt = config.get("magi2_moe_quant_ckpt")
+        if offline_ckpt is not None:
+            if not isinstance(offline_ckpt, str) or not offline_ckpt.strip():
+                raise ValueError("magi2_moe_quant_ckpt must be a non-empty directory path string or null")
+            if moe_backend not in ("mindie_fused", "mindie_fused_w8a8"):
+                raise ValueError(
+                    f"magi2_moe_quant_ckpt (offline msModelSlim quantized checkpoint) is only supported with magi2_moe_backend in ('mindie_fused', 'mindie_fused_w8a8'), got {moe_backend!r}"
+                )
+            config["magi2_moe_quant_ckpt"] = offline_ckpt.rstrip("/")
 
     # Validate parallel topology (official MAGI-2 has no CFG; all GPUs run Ulysses SP + MoE EP).
     parallel = config.get("parallel") or {}

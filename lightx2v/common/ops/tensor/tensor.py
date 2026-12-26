@@ -68,7 +68,11 @@ class DefaultTensor:
         return tensor
 
     def _create_cpu_pin_tensor(self, tensor):
-        pin_tensor = torch.empty(tensor.shape, pin_memory=True, dtype=tensor.dtype)
+        try:
+            pin_tensor = torch.empty(tensor.shape, pin_memory=True, dtype=tensor.dtype)
+        except Exception:
+            # Ascend hosts can cap pinned memory (rtsMallocHost OOM); fall back to pageable CPU memory.
+            pin_tensor = torch.empty(tensor.shape, dtype=tensor.dtype)
         pin_tensor.copy_(tensor)
         del tensor
         return pin_tensor
