@@ -4,6 +4,10 @@
 
 Run from the LightX2V repository root with 8 GPUs, PyTorch 2.11+, Triton 3.6+ and `transformers==5.17.0`.
 
+## Multi-platform inference and pipeline parallelism
+
+The existing H100 and RTX 5090 presets use WeightModule. The [multi-platform presets](modules/README.md) use `--model_cls magi2` with `model_variant=base` or `model_variant=preview`. The base model supports [resident inference on two 8-GPU hosts](../../configs/magi2/magi2_pp_16gpu.json). Both models have [MLU590 launchers](../platforms/mlu/MAGI2.md).
+
 ## Download weights
 
 ```bash
