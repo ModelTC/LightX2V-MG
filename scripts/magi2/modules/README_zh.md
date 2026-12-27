@@ -26,6 +26,16 @@ bash scripts/magi2/modules/run_magi2_i2av_8gpu.sh
 
 输出在 `save_results/`。示例用 16 步生成 720p 音视频，文生示例请求 1 秒，图生示例请求 2 秒。可调整 `--seconds` 和 `--size 高 宽`。支持 720×1280、1280×720、832×1120、1120×832、960×960、640×1472。总帧数向上对齐为 4n−2，末帧复制一次，25 fps，44.1 kHz 双声道。保存 MP4 时使用 H.264（CRF 17、medium、无 B 帧），音轨保留视频时长内的完整 AAC 包。要使用原始 Wan 解码器，可设 `video_decoder=wan`。
 
+### 沐曦 C500
+
+8 卡启动脚本使用 [SP8、EP8 和逐层卸载](../../../configs/platforms/metax/magi2_8gpu.json)。在沐曦 PyTorch 环境中安装匹配 MACA 的 FlashAttention 2、Triton、`mcoplib` 和 `mctlassEx`。保留上述目录结构和 `transformers==5.17.0`。可将 `moe_backend` 改为 `torch` 对照逐专家计算。
+
+C500 配置使用可分页的主机内存存放 DiT 权重。测试机上每个进程需要约 142 GiB，全量锁页会导致分配失败。首步推理可能需要从磁盘读取权重。
+
+```bash
+MAGI2_MODEL_PATH=/path/to/MAGI-2 bash scripts/platforms/metax/run_magi2_8card.sh
+```
+
 ### 可选算子
 
 在 H100 上，分组专家依赖 PyTorch 2.11 的 `_grouped_mm` 和 Triton 3.6 的 TMA 接口，融合注意力依赖提供 `flash_attn_interface` 的 FlashAttention 3。

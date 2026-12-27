@@ -1,11 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 """Grouped MAGI-2 experts on Hopper, with native [gate; up] checkpoint rows."""
 
+from functools import partial
+
 import torch
 import triton
 import triton.language as tl
 from triton.language.extra.cuda import libdevice
 from triton.tools.tensor_descriptor import TensorDescriptor
+
+from .grouped_moe import run_grouped_moe
 
 
 @triton.jit
@@ -33,18 +37,6 @@ def _gate_up_swiglu(X, W, Y, rows, starts, experts, E: tl.constexpr, D: tl.const
     tl.store(Y + i[:, None] * H + j[None, :], g * sigmoid * (u + 1.0), mask=i[:, None] < end)
 
 
-@triton.jit
-def _combine(X, positions, weights, Y, stride: tl.constexpr, D: tl.constexpr, TOP_K: tl.constexpr):
-    i = tl.program_id(0)
-    j = tl.arange(0, D)
-    out = tl.full([D], 0.0, tl.float32)
-    for k in tl.static_range(TOP_K):
-        pos = tl.load(positions + i * TOP_K + k).to(tl.int64)
-        weight = tl.load(weights + i * TOP_K + k)
-        out += tl.load(X + pos * D + j).to(tl.float32) * weight
-    tl.store(Y + i * stride + j, out)
-
-
 def _project(x, gate_up, offsets):
     bm, bn, bk = 128, 128, 64
     n, dim = x.shape
@@ -63,27 +55,15 @@ def _project(x, gate_up, offsets):
     return hidden
 
 
-def _experts(x, ids, probs, gate_up, down, out):
-    n, dim = x.shape
+def _experts(x, ids, weights, gate_up, down):
     top_k = ids.size(1)
-    # Preserve the reference's ascending expert order for each FP32 sum.
-    ordered, slots = ids.int().sort(dim=-1)
-    weights = probs.gather(-1, slots)
-    grouped, perm = ordered.flatten().sort(stable=True)
+    grouped, perm = ids.flatten().sort(stable=True)
     offsets = torch.searchsorted(grouped, torch.arange(len(gate_up), dtype=torch.int32, device=x.device), right=True, out_int32=True)
     hidden = _project(x.index_select(0, perm // top_k), gate_up, offsets)
     routed = torch._grouped_mm(hidden, down.transpose(1, 2), offs=offsets)
     positions = torch.empty_like(grouped)
-    positions.scatter_(0, perm, torch.arange(n * top_k, device=x.device, dtype=torch.int32))
-    _combine[(n,)](routed, positions, weights, out, out.stride(0), dim, top_k, enable_fp_fusion=False)
+    positions.scatter_(0, perm, torch.arange(perm.numel(), device=x.device, dtype=torch.int32))
+    return routed, positions
 
 
-def grouped_moe(x, ids, probs, gate_up, down, chunk_size):
-    heads = x.size(1)
-    chunk_size = chunk_size or len(x)
-    out = torch.empty_like(x)
-    for i, (gu, dw) in enumerate(zip(gate_up.chunk(heads), down.chunk(heads))):
-        for start in range(0, len(x), chunk_size):
-            rows = slice(start, start + chunk_size)
-            _experts(x[rows, i], ids[i, rows], probs[i, rows], gu, dw, out[rows, i])
-    return out
+grouped_moe = partial(run_grouped_moe, experts=_experts)

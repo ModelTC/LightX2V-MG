@@ -26,6 +26,16 @@ bash scripts/magi2/modules/run_magi2_i2av_8gpu.sh
 
 The examples use 16 steps and save 720p clips under `save_results/`. The text example requests one second and the first-frame example requests two. Set `--seconds` and `--size HEIGHT WIDTH`. Valid shapes are 720×1280, 1280×720, 832×1120, 1120×832, 960×960 and 640×1472. The output rounds up to 4n−2 frames including a repeated last frame, at 25 fps with 44.1 kHz stereo audio. MP4 output uses H.264 at CRF 17 with the medium preset and no B-frames. The audio track keeps complete AAC packets within the video duration. Set `video_decoder=wan` to use the original Wan decoder.
 
+### MetaX C500
+
+The eight-card launcher uses [SP8, EP8 and block offload](../../../configs/platforms/metax/magi2_8gpu.json). Install FlashAttention 2, Triton, `mcoplib` and `mctlassEx` builds matching your MACA and MetaX PyTorch versions. Use the checkpoint layout above and `transformers==5.17.0`. To compare against the per-expert implementation, set `moe_backend` to `torch`.
+
+The C500 configuration leaves the DiT weights in pageable host memory. Pinning all 142 GiB per rank exceeded the host allocation limit on the test machine. The first step may read weights from disk.
+
+```bash
+MAGI2_MODEL_PATH=/path/to/MAGI-2 bash scripts/platforms/metax/run_magi2_8card.sh
+```
+
 ### Optional kernels
 
 On H100, grouped experts use PyTorch 2.11 `_grouped_mm` and Triton 3.6 tensor descriptors. Fused attention uses FlashAttention 3 with `flash_attn_interface`.

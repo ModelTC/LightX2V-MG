@@ -7,7 +7,7 @@ from lightx2v_platform.base.global_var import AI_DEVICE, PLATFORM
 from lightx2v_platform.ops.magi2 import get_op
 
 _flash = None
-if PLATFORM == "cuda":
+if PLATFORM in ("cuda", "metax_cuda"):
     try:
         from flash_attn import flash_attn_func as _flash
     except ImportError as error:

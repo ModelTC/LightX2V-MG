@@ -14,6 +14,7 @@ ROUTE_NORM_EPS = 1e-12
 _BUFFERS = {}
 _backend = None
 _HAS_CUDA = PLATFORM == "cuda" and find_spec("triton") is not None
+_HAS_METAX = PLATFORM == "metax_cuda" and find_spec("triton") is not None
 _HAS_MLU = PLATFORM == "cambricon_mlu" and find_spec("torch_mlu_ops") is not None and find_spec("triton") is not None
 
 
@@ -24,6 +25,8 @@ def get_op(tensor, name):
     if _backend is None:
         if _HAS_CUDA:
             from . import cuda as _backend
+        elif _HAS_METAX:
+            from . import metax_cuda as _backend
         elif _HAS_MLU:
             from . import cambricon_mlu as _backend
     return getattr(_backend, name, None)
