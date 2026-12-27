@@ -9,7 +9,7 @@ import triton.language as tl
 from triton.language.extra.cuda import libdevice
 from triton.tools.tensor_descriptor import TensorDescriptor
 
-from ..grouped_moe import run_grouped_moe
+from .grouped_moe import run_grouped_moe
 
 
 @triton.jit

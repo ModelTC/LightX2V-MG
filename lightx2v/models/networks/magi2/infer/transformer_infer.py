@@ -11,6 +11,7 @@ import torch.distributed as dist
 import torch.nn.functional as F
 from loguru import logger
 
+from lightx2v.common.ops.norm.rms_norm import apply_modality_rms_norm
 from lightx2v.common.transformer_infer.transformer_infer import BaseTransformerInfer
 from lightx2v.models.networks.magi2 import ops
 from lightx2v.models.networks.magi2.arch_config import (
@@ -40,7 +41,6 @@ from lightx2v.models.networks.magi2.weights.transformer_weights import (
     Magi2RefinerTransformerWeights,
     Magi2TransformerWeights,
 )
-from lightx2v_platform.ops.norm.rms_norm import apply_modality_rms_norm
 
 
 def _is_plain_bf16_mm(mm_w) -> bool:

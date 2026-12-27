@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 from functools import cache, partial
 
+from lightx2v.common.ops.moe.grouped_moe import run_grouped_moe
 from lightx2v_platform.ops.activation.metax_cuda.swiglu7 import swiglu7
 
-from ..grouped_moe import run_grouped_moe
 from .metax_mctlass_moe import MctlassExpertGemm
 
 _expert_gemm = cache(MctlassExpertGemm)

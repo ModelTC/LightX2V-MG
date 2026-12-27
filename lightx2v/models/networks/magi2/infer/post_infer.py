@@ -6,6 +6,7 @@ from __future__ import annotations
 import torch
 import torch.distributed as dist
 
+from lightx2v.common.ops.norm.rms_norm import apply_modality_rms_norm
 from lightx2v.models.networks.magi2.arch_config import (
     Magi2ArchConfig,
     Magi2PreviewArchConfig,
@@ -18,7 +19,6 @@ from lightx2v.models.networks.magi2.magi2_packing import (
 )
 from lightx2v.models.networks.magi2.packing import Magi2SegmentLayout, SpShardPlan, gather_packed_rows
 from lightx2v.models.networks.magi2.weights.post_weights import Magi2PostWeights, Magi2PreviewPostWeights
-from lightx2v_platform.ops.norm.rms_norm import apply_modality_rms_norm
 
 
 class Magi2PostInfer:

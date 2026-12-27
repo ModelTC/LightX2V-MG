@@ -9,15 +9,15 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 
-from lightx2v_platform.ops.a2a import get_ulysses_qkv
-from lightx2v_platform.ops.activation import get_swiglu7, swiglu7_pair
-from lightx2v_platform.ops.attn import torch_attention
-from lightx2v_platform.ops.attn.flash_attention import clear_attention_cache, flash_attention, get_sparse_attention
-from lightx2v_platform.ops.mm import qkvg
-from lightx2v_platform.ops.moe.routed import ROUTE_NORM_EPS, clear_moe_cache, get_grouped_moe, get_ranked_moe
-from lightx2v_platform.ops.norm import get_mhc, get_unscaled_rms, mhc
-from lightx2v_platform.ops.norm.rms_norm import apply_modality_rms_norm
-from lightx2v_platform.ops.rope.qknorm_rope import qknorm_rope_pack
+from lightx2v.common.ops.attn import torch_attention
+from lightx2v.common.ops.attn.flash_attn import clear_attention_cache, flash_attention, get_sparse_attention
+from lightx2v.common.ops.attn.ulysses_prepost import get_ulysses_qkv
+from lightx2v.common.ops.mm import qkvg
+from lightx2v.common.ops.moe.routed import ROUTE_NORM_EPS, clear_moe_cache, get_grouped_moe, get_ranked_moe
+from lightx2v.common.ops.norm import mhc
+from lightx2v.common.ops.norm.rms_norm import apply_modality_rms_norm, get_unscaled_rms
+from lightx2v.common.ops.rope.qknorm_rope import qknorm_rope_pack
+from lightx2v.common.ops.swiglu7 import get_swiglu7, swiglu7_pair
 from lightx2v_platform.ops.utils.staging import clear_staging_buffers, staging_buffer
 
 from .packing import _get_process_group, cached_modality_runs, clear_modality_cache
@@ -257,7 +257,7 @@ def magi2_mhc_pre_norm_fused_op(
     k_dim = num_stream * hidden
     w_phi_pad = mhc.get_mhc_w_phi_pad(mhc_norm_weight, phi_fused, mhc_num_modality)
     runs = ((0, tokens, 0),) if mhc_num_modality == 1 else cached_modality_runs(modality_ids)
-    backend = get_mhc(streams)
+    backend = mhc.get_mhc(streams)
     if backend is not None:
         result = backend.mhc_pre_norm(streams, w_phi_pad, alpha_pre, bias_pre, matmul_scale, mhc_eps, out_norm_weight, out_norm_eps, modality_ids, runs, out_num_modality)
         if result is not None:
@@ -299,7 +299,7 @@ def magi2_mhc_sinkhorn_mix_output_op(
     eps: float,
 ) -> torch.Tensor:
     tokens, num_stream, hidden = streams.shape
-    backend = get_mhc(streams)
+    backend = mhc.get_mhc(streams)
     if backend is not None:
         result = backend.mhc_mix_output(streams, block_out, h_post, h_res, alpha_post, bias_post, alpha_res, bias_res, matmul_scale, sinkhorn_iters, eps)
         if result is not None:
@@ -655,7 +655,7 @@ def grouped_mhc_pre(s, mhc_w, norm, sizes, fused, iterations):
     pre, post, residual = logits.split((n, n, n * n), dim=-1)
     mix = residual.view(len(s), n, n).softmax(dim=-1) + 1e-12
     weights = _stream_cast(pre.sigmoid(), s.dtype)
-    backend = get_mhc(s) if fused else None
+    backend = mhc.get_mhc(s) if fused else None
     if backend is not None:
         mix, x = backend.mix_streams(s, weights, mix)
     else:
@@ -668,7 +668,7 @@ def grouped_mhc_pre(s, mhc_w, norm, sizes, fused, iterations):
 
 
 def grouped_mhc_post(s, out, post, mix, fused):
-    backend = get_mhc(s) if fused else None
+    backend = mhc.get_mhc(s) if fused else None
     if backend is not None:
         return backend.merge_streams(s, out, post, mix)
     spread = torch.einsum("tn,tc->tnc", post.float(), out.float())

@@ -1,5 +1,7 @@
 import torch
 
+from lightx2v_platform.ops.utils.backend import triton_platform
+
 from .utils.seq_p import pack_seq_p_tensor, unpack_seq_p_tensor, validate_quant_scheme
 
 try:
@@ -8,6 +10,13 @@ except ImportError as exc:
     if exc.name not in ("triton", "triton.language.extra.cuda"):
         raise
     ulysses_layout = None
+
+
+def get_ulysses_qkv(x):
+    if triton_platform(x.device) == "cuda":
+        from .kernels import ulysses_qkv
+
+        return ulysses_qkv
 
 
 def _join_tokens(tensor, aux, aux_first):

@@ -6,10 +6,10 @@ import triton
 import triton.language as tl
 from torch.utils.weak import WeakTensorKeyDictionary
 
-from lightx2v_platform.ops.activation import SWIGLU7_ALPHA, SWIGLU7_LIMIT
+from lightx2v.common.ops.swiglu7 import SWIGLU7_ALPHA, SWIGLU7_LIMIT
 from lightx2v_platform.ops.utils.staging import staging_buffer
 
-from ..routed import ROUTE_NORM_EPS
+from .routed import ROUTE_NORM_EPS
 
 try:
     from triton.experimental import gluon

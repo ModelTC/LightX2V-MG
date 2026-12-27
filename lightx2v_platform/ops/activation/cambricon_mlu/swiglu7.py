@@ -4,7 +4,7 @@ import triton
 import triton.language as tl
 from torch_mlu_ops.triton.utils import get_total_core_num
 
-from lightx2v_platform.ops.activation import SWIGLU7_ALPHA, SWIGLU7_LIMIT
+from lightx2v.common.ops.swiglu7 import SWIGLU7_ALPHA, SWIGLU7_LIMIT
 
 
 @triton.jit

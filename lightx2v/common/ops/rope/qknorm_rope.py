@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import torch
 
-from lightx2v_platform.ops.norm.rms_norm import apply_modality_rms_norm
+from lightx2v.common.ops.norm.rms_norm import apply_modality_rms_norm
 
 
 def qknorm_rope_pack(

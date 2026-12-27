@@ -28,6 +28,8 @@ except (ImportError, AttributeError) as exc:
 
 from lightx2v.utils import workload_stats
 from lightx2v.utils.registry_factory import ATTN_WEIGHT_REGISTER
+from lightx2v_platform.base.global_var import AI_DEVICE, PLATFORM
+from lightx2v_platform.ops.utils.backend import TRITON_PLATFORM, triton_platform
 
 from .template import AttnWeightTemplate
 
@@ -338,3 +340,43 @@ class SparseFlashAttn4Weight(AttnWeightTemplate):
             workload_stats.record_sparse_attn(q, k, v, sparse_map, self.BLKQ, self.BLKK, operator="spas_flash_attn4", layout="BSHD")
         x = x.reshape(bs * max_seqlen_q, -1)
         return x
+
+
+def flash_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, *, with_lse=False):
+    """Sequence-major attention for one clip, optionally returning per-head log-sum-exp."""
+    if q.device.type != AI_DEVICE:
+        return None
+    if TRITON_PLATFORM == "cambricon_mlu":
+        from lightx2v_platform.ops.attn.cambricon_mlu.flash_attn import flash_attention as mlu_flash
+
+        return mlu_flash(q, k, v, with_lse=with_lse)
+    if PLATFORM == "metax_cuda":
+        from lightx2v_platform.ops.attn.metax_cuda.metax_flash_attn import flash_attn_func as _flash
+    elif PLATFORM == "cuda":
+        _flash = flash_attn_func_v2
+    else:
+        return None
+    if _flash is None:
+        return None
+    if with_lse:
+        out, lse, _ = _flash(q[None], k[None], v[None], softmax_scale=q.size(-1) ** -0.5, return_attn_probs=True)
+        return out[0], lse[0].T
+    return _flash(q[None], k[None], v[None])[0]
+
+
+def get_sparse_attention(q):
+    platform = triton_platform(q.device)
+    if platform == "cuda":
+        from . import sparse_attn
+    elif platform == "cambricon_mlu":
+        from lightx2v_platform.ops.attn.cambricon_mlu import sparse_attn
+    else:
+        return None
+    return sparse_attn
+
+
+def clear_attention_cache():
+    if TRITON_PLATFORM == "cambricon_mlu":
+        from lightx2v_platform.ops.attn.cambricon_mlu.sparse_attn import clear_cache
+
+        clear_cache()

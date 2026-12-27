@@ -16,9 +16,9 @@ from safetensors.torch import load_file
 from torch import nn
 from torch.nn.utils import remove_weight_norm, weight_norm
 
+from lightx2v.common.ops.attn.flash_attn import flash_attention
 from lightx2v.models.networks.magi2.vae_quant import restore_vae_weights
 from lightx2v_platform.base.global_var import AI_DEVICE
-from lightx2v_platform.ops.attn.flash_attention import flash_attention
 
 torch_device_module = getattr(torch, AI_DEVICE)
 

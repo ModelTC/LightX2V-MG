@@ -6,7 +6,7 @@ import triton
 import triton.language as tl
 from triton.language.extra.cuda import libdevice
 
-from lightx2v_platform.ops.activation import SWIGLU7_ALPHA, SWIGLU7_LIMIT
+from lightx2v.common.ops.swiglu7 import SWIGLU7_ALPHA, SWIGLU7_LIMIT
 
 
 @triton.jit

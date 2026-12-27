@@ -13,14 +13,13 @@ import triton
 import triton.language as tl
 from torch.utils.weak import WeakTensorKeyDictionary
 
-from lightx2v_platform.ops.a2a.nvidia.ulysses_qkv import (
+from lightx2v.common.ops.attn.kernels.ulysses_qkv import (
     _qknorm_rope_pack_kernel,
     _unpack_out_gate_kernel,
     _unpack_qkv_kernel,
 )
-from lightx2v_platform.ops.activation import SWIGLU7_ALPHA, SWIGLU7_LIMIT
-from lightx2v_platform.ops.mm import qkvg, w8a8
-from lightx2v_platform.ops.moe.nvidia.ranked_moe import (
+from lightx2v.common.ops.mm import qkvg
+from lightx2v.common.ops.moe.ranked_moe import (
     _GL_BK,
     _GL_BN,
     _GL_STAGES,
@@ -33,16 +32,18 @@ from lightx2v_platform.ops.moe.nvidia.ranked_moe import (
     clear_gate_cache,
     get_gate_bf16x3,
 )
-from lightx2v_platform.ops.moe.nvidia.ranked_moe import split_bf16x3 as magi2_split_bf16x3  # noqa: F401
-from lightx2v_platform.ops.moe.routed import ROUTE_NORM_EPS
-from lightx2v_platform.ops.norm import mhc
-from lightx2v_platform.ops.norm.nvidia.mhc import (
+from lightx2v.common.ops.moe.ranked_moe import split_bf16x3 as magi2_split_bf16x3  # noqa: F401
+from lightx2v.common.ops.moe.routed import ROUTE_NORM_EPS
+from lightx2v.common.ops.norm import mhc
+from lightx2v.common.ops.norm.triton_mhc import (
     _mhc_mix_input_rmsnorm_kernel,
     _mhc_mix_output_kernel,
     _mhc_rmsnorm_proj_kernel,
     _mhc_sinkhorn_post_kernel,
 )
-from lightx2v_platform.ops.rope.qknorm_rope import qknorm_rope_pack
+from lightx2v.common.ops.rope.qknorm_rope import qknorm_rope_pack
+from lightx2v.common.ops.swiglu7 import SWIGLU7_ALPHA, SWIGLU7_LIMIT
+from lightx2v_platform.ops.mm import w8a8
 
 from . import sage2_dispatch
 from .ops import magi2_modality_linear_op

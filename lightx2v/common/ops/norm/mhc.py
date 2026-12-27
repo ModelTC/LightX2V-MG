@@ -4,6 +4,8 @@ from __future__ import annotations
 import torch
 from torch.utils.weak import WeakTensorKeyDictionary
 
+from lightx2v_platform.ops.utils.backend import triton_platform
+
 _W_PHI_PAD_CACHE = WeakTensorKeyDictionary()
 
 
@@ -39,3 +41,10 @@ def get_mhc_w_phi_pad(norm_weight: torch.Tensor, phi_fused: torch.Tensor, num_mo
     w_pad[:, :, :n_cols].copy_((nw.unsqueeze(-1) * phi_f.unsqueeze(0)).bfloat16())
     _W_PHI_PAD_CACHE[phi_fused] = (key, w_pad)
     return w_pad
+
+
+def get_mhc(x):
+    if triton_platform(x.device) == "cuda":
+        from . import triton_mhc
+
+        return triton_mhc
