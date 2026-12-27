@@ -3,6 +3,7 @@
   "cpu_offload": true,
   "offload_granularity": "block",
   "pin_cpu_memory": true,
+  "magi2_block_resident_gb": 68,
   "text_encoder_cpu_offload": true,
   "vae_cpu_offload": true,
   "video_decoder": "turbo",

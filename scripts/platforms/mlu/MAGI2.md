@@ -2,7 +2,7 @@
 
 Use eight 80 GB MLU590 cards in one host. Install the Cambricon builds of PyTorch, torch_mlu and torch_mlu_ops for the same runtime. The tested environment uses PyTorch 2.13.0, torch_mlu 1.34.1, torch_mlu_ops 1.13.0, Triton 3.4.0+mlu2.1.3 and Transformers 5.17.0. Install the [MAGI-2 dependencies and checkpoints](../../magi2/modules/README.md) using the MLU PyTorch environment. CUDA FlashAttention is not needed.
 
-Set `lightx2v_path` and `model_path` in the corresponding launcher. Both launchers select `cambricon_mlu` and use CNCL. Run one at a time on a host.
+Set `MAGI2_MODEL_PATH` to the checkpoint directory. For Preview, edit `lightx2v_path` and `model_path` in its launcher. Both launchers select `cambricon_mlu` and use CNCL. Run one at a time on a host.
 
 ## MAGI-2
 
@@ -11,6 +11,18 @@ Set `lightx2v_path` and `model_path` in the corresponding launcher. Both launche
 ```bash
 bash scripts/platforms/mlu/run_magi2_8card.sh
 ```
+
+The 720p, one-second preset reserves 68 GiB per card for weights and prefetch buffers. On MLU590 with SP8 and EP8 this keeps 17 of the 40 blocks resident and streams 84.79 GiB per card per step. For longer clips or less free memory, reduce `magi2_block_resident_gb`. Set it to `0` to stream all blocks.
+
+By default, the launcher inherits CPU and memory placement. On a NUMA host, check `cnmon topo -m` and `numactl -H`. To bind workers, set both lists in local rank order and install `numactl`. Each entry selects the CPU cores or memory nodes for one worker. For example, on a host where pairs of cards are attached to nodes 2, 3, 5 and 7, spread the pinned weights over two nodes per pair within the same socket.
+
+```bash
+export MAGI2_CPU_LISTS="32-39 40-47 48-55 56-63 80-87 88-95 112-119 120-127"
+export MAGI2_NUMA_NODES="0,2 0,2 1,3 1,3 4,5 4,5 6,7 6,7"
+bash scripts/platforms/mlu/run_magi2_8card.sh
+```
+
+Adjust both lists for the host topology and visible device order. Unset both variables to restore the default placement.
 
 The grouped MoE kernel uses 16384 tokens per head and chunk. Set `moe_chunk_size` to a smaller value to reduce peak memory, or set it to 0 for a single chunk. Set `moe_backend` to `torch` to compare with the portable implementation.
 
