@@ -154,23 +154,14 @@ def load_dit_weights_from_dir(
     return model.eval()
 
 
-def load_magi2_weights(model, checkpoint_dir, shard, device, *, offload_blocks, pin_memory, block_range=None, weight_group=None):
+def load_magi2_weights(model, checkpoint_dir, shard, device, *, offload_blocks, pin_memory, weight_group=None):
     """Read the distributed MAGI-2 weights in their native order and precision."""
     from .layers import GroupedLinear
 
     targets = model.state_dict()
     by_file = defaultdict(list)
     for source, path in read_weight_map(checkpoint_dir).items():
-        name = map_refiner_key(source)
-        if block_range is not None:
-            if name.startswith("blocks."):
-                _, index, key = name.split(".", 2)
-                if int(index) not in block_range:
-                    continue
-                name = f"blocks.{int(index) - block_range.start}.{key}"
-            elif name.startswith(("pre_adapter.", "post_adapter.")) and name not in targets:
-                continue
-        by_file[path].append((source, name))
+        by_file[path].append((source, map_refiner_key(source)))
     loaded = set()
     for path, entries in sorted(by_file.items()):
         with safe_open(path, framework="pt") as handle:

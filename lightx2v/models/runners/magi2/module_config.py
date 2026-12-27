@@ -59,11 +59,6 @@ def _load_base_config(deployment: dict) -> dict:
     chunk = config.get("moe_chunk_size", 0)
     if type(chunk) is not int or chunk < 0:
         raise ValueError("moe_chunk_size must be a non-negative integer")
-    pp = parallel.get("pp_size", 1)
-    if type(pp) is not int or pp < 1:
-        raise ValueError("pp_size must be a positive integer")
-    if pp > 1 and config["cpu_offload"]:
-        raise ValueError("MAGI-2 pipeline parallelism requires cpu_offload=false")
     if parallel.get("shard_linear") and (sp == 1 or config["cpu_offload"]):
         raise ValueError("shard_linear requires resident weights and seq_p_size > 1")
     devices = config.get("text_encoder_devices", 1)
@@ -79,13 +74,13 @@ def _load_base_config(deployment: dict) -> dict:
 
 
 def load_config(deployment_config: dict) -> dict:
+    if (deployment_config.get("parallel") or {}).get("pp_size", 1) != 1:
+        raise ValueError("MAGI-2 does not support pipeline parallelism")
     variant = deployment_config["model_variant"]
     if variant == "base":
         return _load_base_config(deployment_config)
     if variant != "preview":
         raise ValueError("MAGI-2 model_variant must be base or preview")
-    if (deployment_config.get("parallel") or {}).get("pp_size", 1) != 1:
-        raise ValueError("Pipeline parallelism requires model_variant=base")
 
     from lightx2v.models.networks.magi2.arch_config import Magi2RefinerArchConfig
     from lightx2v.models.networks.magi2.checkpoint_io import load_magi2_resized_meta, resolve_preview_arch_config

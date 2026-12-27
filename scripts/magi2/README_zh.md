@@ -4,9 +4,9 @@
 
 使用 8 张 GPU，需 PyTorch 2.11+、Triton 3.6+ 和 `transformers==5.17.0`。以下命令在仓库根目录执行。
 
-## 多平台推理与流水线并行
+## 多平台推理
 
-原有 H100 和 RTX 5090 配置继续使用 WeightModule。选择[多平台配置](modules/README_zh.md)可用 `--model_cls magi2` 运行正式版（`model_variant=base`）或 Preview（`model_variant=preview`）。正式版支持[双机 16 卡常驻推理](../../configs/magi2/magi2_pp_16gpu.json)，两种模型也可使用 [MLU590 启动脚本](../platforms/mlu/MAGI2.md)。
+原有 H100 和 RTX 5090 配置继续使用 WeightModule。选择[多平台配置](modules/README_zh.md)可用 `--model_cls magi2` 运行正式版（`model_variant=base`）或 Preview（`model_variant=preview`）。两种模型也可使用 [MLU590 启动脚本](../platforms/mlu/MAGI2.md)。
 
 ## 下载权重
 

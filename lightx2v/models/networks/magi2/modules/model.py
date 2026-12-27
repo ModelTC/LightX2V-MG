@@ -10,7 +10,6 @@ from .base_model import Magi2DiTBase
 from .branches import Attention, MoELayer
 from .layers import GroupedLinear, HyperConnection, RMSNorm, swiglu7, unscaled_rms
 from .loader import load_magi2_weights
-from .pipeline import Magi2Pipeline
 
 
 class DenseMLP(nn.Module):
@@ -94,22 +93,14 @@ class Magi2Model(Magi2DiTBase):
             attention_backend=config.get("attention_backend", "auto"),
         )
         parallel = config.get("parallel") or {}
-        self.pipeline = None
-        layers = range(arch.num_layers)
-        if parallel.get("pp_size", 1) > 1:
-            group = config["device_mesh"].get_group("pp")
-            self.pipeline = Magi2Pipeline(group, arch.num_layers, parallel.get("pp_layer_counts"))
-            layers = self.pipeline.layers
         shard = Magi2ExpertShard.from_group(ep_group=sp_group, num_heads=arch.num_heads, num_experts=arch.num_experts)
         if arch.num_heads_kv % shard.ep_size:
             raise ValueError(f"MAGI-2 SP size {shard.ep_size} must divide {arch.num_heads_kv} KV heads")
 
         with torch.device("meta"):
-            if layers.start == 0:
-                self.pre_adapter = PreAdapter(arch)
-            self.blocks = nn.ModuleList(Magi2Block(arch, i, sp_group) for i in layers)
-            if layers.stop == arch.num_layers:
-                self.post_adapter = PostAdapter(arch)
+            self.pre_adapter = PreAdapter(arch)
+            self.blocks = nn.ModuleList(Magi2Block(arch, i, sp_group) for i in range(arch.num_layers))
+            self.post_adapter = PostAdapter(arch)
 
         offload = config.get("cpu_offload", False)
         by_block = offload and config.get("offload_granularity", "model") == "block"
@@ -121,7 +112,6 @@ class Magi2Model(Magi2DiTBase):
             adapter_device,
             offload_blocks=by_block,
             pin_memory=offload and config.get("pin_cpu_memory", False),
-            block_range=layers if self.pipeline else None,
             weight_group=sp_group if parallel.get("shard_linear") else None,
         )
         self.eval().requires_grad_(False)
@@ -133,8 +123,7 @@ class Magi2Model(Magi2DiTBase):
             initially_on_cpu=offload,
             adapters_on_device=by_block,
         )
-        self._mm_indices = frozenset(i - layers.start for i in arch.mm_layers if i in layers)
-        self._log_param_summary(f"base layers [{layers.start}, {layers.stop}) (sp=ep={shard.ep_size})", self)
+        self._log_param_summary(f"base (sp=ep={shard.ep_size})", self)
 
     def infer_block(self, block, state, rope, ctx):
         return block(state, rope, ctx)
