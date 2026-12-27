@@ -8,15 +8,17 @@ import torch.nn.functional as F
 
 from lightx2v_platform.ops.a2a import get_ulysses_qkv
 from lightx2v_platform.ops.activation import SWIGLU7_ALPHA, SWIGLU7_LIMIT, get_swiglu7
+from lightx2v_platform.ops.attn import torch_attention
 from lightx2v_platform.ops.attn.flash_attention import clear_attention_cache, get_sparse_attention
+from lightx2v_platform.ops.mm import qkvg
 from lightx2v_platform.ops.moe.routed import ROUTE_NORM_EPS, clear_moe_cache, get_grouped_moe, get_ranked_moe
-from lightx2v_platform.ops.norm import get_mhc
+from lightx2v_platform.ops.norm import get_mhc, mhc
+from lightx2v_platform.ops.norm.rms_norm import apply_modality_rms_norm
+from lightx2v_platform.ops.rope.qknorm_rope import qknorm_rope_pack
 from lightx2v_platform.ops.utils.staging import clear_staging_buffers, staging_buffer
 
-from .. import torch_ops
 from ..packing import _get_process_group, cached_modality_runs, clear_modality_cache
 from ..packing import register_process_group as register_process_group
-from . import torch_attention
 
 
 def clear_magi2_runtime_caches() -> None:
@@ -24,7 +26,8 @@ def clear_magi2_runtime_caches() -> None:
     clear_staging_buffers()
     clear_moe_cache()
     clear_attention_cache()
-    torch_ops.clear_weight_cache()
+    mhc.clear_weight_cache()
+    qkvg.clear_weight_cache()
     clear_modality_cache()
 
 
@@ -255,11 +258,11 @@ def magi2_mhc_pre_norm_fused_op(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     tokens, num_stream, hidden = streams.shape
     k_dim = num_stream * hidden
-    w_phi_pad = torch_ops.get_mhc_w_phi_pad(mhc_norm_weight, phi_fused, mhc_num_modality)
+    w_phi_pad = mhc.get_mhc_w_phi_pad(mhc_norm_weight, phi_fused, mhc_num_modality)
     runs = ((0, tokens, 0),) if mhc_num_modality == 1 else cached_modality_runs(modality_ids)
-    mhc = get_mhc(streams)
-    if mhc is not None:
-        result = mhc.mhc_pre_norm(streams, w_phi_pad, alpha_pre, bias_pre, matmul_scale, mhc_eps, out_norm_weight, out_norm_eps, modality_ids, runs, out_num_modality)
+    backend = get_mhc(streams)
+    if backend is not None:
+        result = backend.mhc_pre_norm(streams, w_phi_pad, alpha_pre, bias_pre, matmul_scale, mhc_eps, out_norm_weight, out_norm_eps, modality_ids, runs, out_num_modality)
         if result is not None:
             return result
 
@@ -276,18 +279,12 @@ def magi2_mhc_pre_norm_fused_op(
     h_pre, h_post, h_res = torch.split(fused, [num_stream, num_stream, num_stream * num_stream], dim=-1)
     gate = torch.sigmoid(alpha_pre.float() * matmul_scale * h_pre + bias_pre.float())
     x_in = torch.einsum("tn,tnc->tc", gate.to(streams.dtype), streams)
-    xf = x_in.float()
-    xf = xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + out_norm_eps)
-    if out_num_modality == 1:
-        x_norm = (xf * out_norm_weight.float()).to(streams.dtype)
-    else:
-        w2 = out_norm_weight.float().view(out_num_modality, hidden).index_select(0, modality_ids)
-        x_norm = (xf * w2).to(streams.dtype)
+    x_norm = apply_modality_rms_norm(x_in, out_norm_weight, num_modality=out_num_modality, modality_ids=modality_ids, eps=out_norm_eps, out_dtype=streams.dtype)
     # Custom op outputs cannot alias two views of the same projection.
     return x_norm, h_post.clone(), h_res.contiguous().view(tokens, num_stream, num_stream)
 
 
-magi2_mhc_pre_norm_fused_op.register_fake(torch_ops.mhc_pre_norm_fake)
+magi2_mhc_pre_norm_fused_op.register_fake(mhc.mhc_pre_norm_fake)
 
 
 @torch.library.custom_op("lightx2v_magi2::mhc_sinkhorn_mix_output", mutates_args=())
@@ -305,9 +302,9 @@ def magi2_mhc_sinkhorn_mix_output_op(
     eps: float,
 ) -> torch.Tensor:
     tokens, num_stream, hidden = streams.shape
-    mhc = get_mhc(streams)
-    if mhc is not None:
-        result = mhc.mhc_mix_output(streams, block_out, h_post, h_res, alpha_post, bias_post, alpha_res, bias_res, matmul_scale, sinkhorn_iters, eps)
+    backend = get_mhc(streams)
+    if backend is not None:
+        result = backend.mhc_mix_output(streams, block_out, h_post, h_res, alpha_post, bias_post, alpha_res, bias_res, matmul_scale, sinkhorn_iters, eps)
         if result is not None:
             return result
     post = 2.0 * torch.sigmoid(alpha_post * matmul_scale * h_post + bias_post)
@@ -337,8 +334,8 @@ def _magi2_mhc_sinkhorn_mix_output_fake(
     return torch.empty_like(streams)
 
 
-magi2_qkvg_linear_op = torch.library.custom_op("lightx2v_magi2::qkvg_linear", torch_ops.qkvg_linear, mutates_args=())
-magi2_qkvg_linear_op.register_fake(torch_ops.qkvg_linear_fake)
+magi2_qkvg_linear_op = torch.library.custom_op("lightx2v_magi2::qkvg_linear", qkvg.qkvg_linear, mutates_args=())
+magi2_qkvg_linear_op.register_fake(qkvg.qkvg_linear_fake)
 
 
 def _fused_qknorm_rope_sp_prep(
@@ -363,7 +360,7 @@ def _fused_qknorm_rope_sp_prep(
         send = staging_buffer(("qkv_send", id(sp_group)), shape, qkv.dtype, qkv.device)
     packed = ulysses is not None and ulysses.pack_qkv(qkv, q_norm_w, k_norm_w, rope, modality_ids, num_modality, num_q, num_kv, head_dim, eps, send)
     if not packed:
-        q, k, v = torch_ops.qknorm_rope_pack(qkv, q_norm_w, k_norm_w, rope, modality_ids, num_modality, num_q, num_kv, head_dim, eps, qkv.dtype)
+        q, k, v = qknorm_rope_pack(qkv, q_norm_w, k_norm_w, rope, modality_ids, num_modality, num_q, num_kv, head_dim, eps, qkv.dtype)
         if sp_size == 1:
             return q, k, v
         for part, target in zip((q, k, v), send.split((local_q, local_kv, local_kv), dim=2)):

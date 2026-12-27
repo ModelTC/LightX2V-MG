@@ -19,7 +19,7 @@ from lightx2v_platform.ops.a2a.nvidia.ulysses_qkv import (
     _unpack_qkv_kernel,
 )
 from lightx2v_platform.ops.activation import SWIGLU7_ALPHA, SWIGLU7_LIMIT
-from lightx2v_platform.ops.mm import w8a8
+from lightx2v_platform.ops.mm import qkvg, w8a8
 from lightx2v_platform.ops.moe.nvidia.ranked_moe import (
     _GL_BK,
     _GL_BN,
@@ -35,14 +35,16 @@ from lightx2v_platform.ops.moe.nvidia.ranked_moe import (
 )
 from lightx2v_platform.ops.moe.nvidia.ranked_moe import split_bf16x3 as magi2_split_bf16x3  # noqa: F401
 from lightx2v_platform.ops.moe.routed import ROUTE_NORM_EPS
+from lightx2v_platform.ops.norm import mhc
 from lightx2v_platform.ops.norm.nvidia.mhc import (
     _mhc_mix_input_rmsnorm_kernel,
     _mhc_mix_output_kernel,
     _mhc_rmsnorm_proj_kernel,
     _mhc_sinkhorn_post_kernel,
 )
+from lightx2v_platform.ops.rope.qknorm_rope import qknorm_rope_pack
 
-from . import sage2_dispatch, torch_ops
+from . import sage2_dispatch
 from .packing import _get_process_group, cached_modality_runs, clear_modality_cache
 from .packing import register_process_group as register_process_group
 from .packing import split_modality_ids as split_modality_ids
@@ -108,7 +110,8 @@ def clear_magi2_runtime_caches() -> None:
     """Release cached staging buffers, fused weight copies, and tensor metadata caches."""
     sage2_dispatch.clear_sessions()
     _STAGING_BUFFER_CACHE.clear()
-    torch_ops.clear_weight_cache()
+    mhc.clear_weight_cache()
+    qkvg.clear_weight_cache()
     _V2_MHC_W_PAD_CACHE.clear()
     clear_gate_cache()
     clear_modality_cache()
@@ -1187,7 +1190,7 @@ def magi2_mhc_pre_norm_fused_op(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     tokens, num_stream, hidden = streams.shape
     k_dim = num_stream * hidden
-    w_phi_pad = torch_ops.get_mhc_w_phi_pad(mhc_norm_weight, phi_fused, mhc_num_modality)
+    w_phi_pad = mhc.get_mhc_w_phi_pad(mhc_norm_weight, phi_fused, mhc_num_modality)
     block_c = triton.next_power_of_2(hidden)
     if not streams.is_cuda or num_stream != 4 or k_dim % 128 or streams.dtype != torch.bfloat16 or block_c > 8192:
         flat = streams.reshape(tokens, k_dim).float()
@@ -1279,7 +1282,7 @@ def magi2_mhc_pre_norm_fused_op(
     return x_norm, h_post, h_res
 
 
-magi2_mhc_pre_norm_fused_op.register_fake(torch_ops.mhc_pre_norm_fake)
+magi2_mhc_pre_norm_fused_op.register_fake(mhc.mhc_pre_norm_fake)
 
 
 @torch.library.custom_op("lightx2v::magi2_mhc_sinkhorn_mix_output", mutates_args=())
@@ -1590,7 +1593,7 @@ def magi2_v2_mhc_pre_norm_fused_op(
     return x_norm, h_post, h_res
 
 
-magi2_v2_mhc_pre_norm_fused_op.register_fake(torch_ops.mhc_pre_norm_fake)
+magi2_v2_mhc_pre_norm_fused_op.register_fake(mhc.mhc_pre_norm_fake)
 
 
 @torch.library.custom_op("lightx2v::magi2_v2_mhc_sinkhorn_mix_output", mutates_args=())
@@ -1672,8 +1675,8 @@ def _magi2_v2_mhc_sinkhorn_mix_output_fake(
 # ---------------------------------------------------------------------------
 
 
-magi2_qkvg_linear_op = torch.library.custom_op("lightx2v::magi2_qkvg_linear", torch_ops.qkvg_linear, mutates_args=())
-magi2_qkvg_linear_op.register_fake(torch_ops.qkvg_linear_fake)
+magi2_qkvg_linear_op = torch.library.custom_op("lightx2v::magi2_qkvg_linear", qkvg.qkvg_linear, mutates_args=())
+magi2_qkvg_linear_op.register_fake(qkvg.qkvg_linear_fake)
 
 
 def _sp_exchange(send, group, quant_scheme):
@@ -1772,7 +1775,7 @@ def _fused_qknorm_rope_sp_prep(
     seq_local = qkv.shape[0]
     rot_d = rope.shape[-1]
     if not qkv.is_cuda or head_dim != 128 or rot_d % 2 != 0 or rot_d // 2 > 64 or head_dim - rot_d < 0 or head_dim - rot_d > 64:
-        q, k, v = torch_ops.qknorm_rope_pack(qkv, q_norm_w, k_norm_w, rope, modality_ids, num_modality, num_q, num_kv, head_dim, eps, qkv.dtype)
+        q, k, v = qknorm_rope_pack(qkv, q_norm_w, k_norm_w, rope, modality_ids, num_modality, num_q, num_kv, head_dim, eps, qkv.dtype)
         if sp_size > 1 and sp_group is not None:
             return _ulysses_packed_qkv_a2a(q, k, v, sp_group, quant_scheme)
         return q, k, v

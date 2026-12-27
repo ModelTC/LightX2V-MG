@@ -1,4 +1,5 @@
-"""PyTorch attention for MAGI-2."""
+# SPDX-License-Identifier: Apache-2.0
+"""PyTorch attention with grouped queries, per-head sinks and block ranges."""
 
 import torch
 import torch.nn.functional as F

@@ -11,6 +11,7 @@ import torch.nn.functional as F
 
 from lightx2v_platform.ops.activation import SWIGLU7_ALPHA, SWIGLU7_LIMIT, get_swiglu7
 from lightx2v_platform.ops.norm import get_mhc, get_unscaled_rms
+from lightx2v_platform.ops.norm.rms_norm import apply_modality_rms_norm
 
 from ..arch_config import Magi2PreviewArchConfig, Magi2RefinerArchConfig
 from ..packing import Magi2SegmentLayout, fourier_rope, freq_bands, local_rows, sinusoidal_embedding_1d
@@ -56,14 +57,7 @@ class Magi2ModalityRMSNorm(nn.Module):
         self.weight = nn.Parameter(torch.ones(num_modality * width, dtype=torch.float32))
 
     def forward(self, x: torch.Tensor, modality_ids: torch.Tensor | None = None, *, out_dtype: torch.dtype | None = None) -> torch.Tensor:
-        dtype = out_dtype or x.dtype
-        xf = x.float()
-        xf = xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + self.eps)
-        if self.num_modality == 1:
-            return (xf * self.weight.float()).to(dtype)
-        weight = self.weight.float().view(self.num_modality, self.width)
-        gathered = weight.index_select(0, modality_ids)
-        return (xf * gathered.reshape(-1, *(1,) * (x.dim() - 2), self.width)).to(dtype)
+        return apply_modality_rms_norm(x, self.weight, num_modality=self.num_modality, modality_ids=modality_ids, eps=self.eps, out_dtype=out_dtype)
 
 
 # ---------------------------------------------------------------------------

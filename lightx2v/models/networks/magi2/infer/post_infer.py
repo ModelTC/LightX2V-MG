@@ -17,8 +17,8 @@ from lightx2v.models.networks.magi2.magi2_packing import (
     Magi2OfficialSequence,
 )
 from lightx2v.models.networks.magi2.packing import Magi2SegmentLayout, SpShardPlan, gather_packed_rows
-from lightx2v.models.networks.magi2.weights.common import apply_modality_rms_norm
 from lightx2v.models.networks.magi2.weights.post_weights import Magi2PostWeights, Magi2PreviewPostWeights
+from lightx2v_platform.ops.norm.rms_norm import apply_modality_rms_norm
 
 
 class Magi2PostInfer:

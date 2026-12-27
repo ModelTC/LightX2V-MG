@@ -42,7 +42,6 @@ from lightx2v.models.networks.magi2.kernels import (
 from lightx2v.models.networks.magi2.weights.common import (
     Magi2DenseMLPWeights,
     Magi2MoEMLPWeights,
-    apply_modality_rms_norm,
 )
 from lightx2v.models.networks.magi2.weights.transformer_weights import (
     Magi2BlockWeights,
@@ -55,6 +54,7 @@ from lightx2v.models.networks.magi2.weights.transformer_weights import (
     Magi2RefinerTransformerWeights,
     Magi2TransformerWeights,
 )
+from lightx2v_platform.ops.norm.rms_norm import apply_modality_rms_norm
 
 
 def _is_plain_bf16_mm(mm_w) -> bool:
