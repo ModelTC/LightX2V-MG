@@ -18,6 +18,7 @@ from lightx2v.common.offload.module_adapter import (
     assign_module_tensor,
     module_tensors,
 )
+from lightx2v.common.offload.resident import uniform_resident_indices
 from lightx2v.common.transformer_infer.transformer_infer import BaseTransformerInfer
 from lightx2v.models.networks.magi2.modules.kernels import clear_magi2_runtime_caches
 from lightx2v_platform.base.global_var import AI_DEVICE
@@ -207,7 +208,7 @@ class Magi2DiTBase(nn.Module, BaseTransformerInfer):
                 remaining -= max(0, len(indices) - 2) * size
             else:
                 # Spread resident layers over the stack so prefetch can overlap their compute.
-                resident.update(indices[k * len(indices) // count] for k in range(count))
+                resident.update(indices[i] for i in uniform_resident_indices(len(indices), count))
                 remaining -= count * size
         return frozenset(resident), True
 

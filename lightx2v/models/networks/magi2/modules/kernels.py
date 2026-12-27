@@ -7,9 +7,9 @@ import torch.distributed as dist
 import torch.nn.functional as F
 
 from lightx2v_platform.ops.a2a import get_ulysses_qkv
-from lightx2v_platform.ops.activation import SWIGLU7_ALPHA, SWIGLU7_LIMIT, get_swiglu7
+from lightx2v_platform.ops.activation import get_swiglu7, swiglu7_pair
 from lightx2v_platform.ops.attn import torch_attention
-from lightx2v_platform.ops.attn.flash_attention import clear_attention_cache, get_sparse_attention
+from lightx2v_platform.ops.attn.flash_attention import clear_attention_cache, flash_attention, get_sparse_attention
 from lightx2v_platform.ops.mm import qkvg
 from lightx2v_platform.ops.moe.routed import ROUTE_NORM_EPS, clear_moe_cache, get_grouped_moe, get_ranked_moe
 from lightx2v_platform.ops.norm import get_mhc, mhc
@@ -18,7 +18,6 @@ from lightx2v_platform.ops.rope.qknorm_rope import qknorm_rope_pack
 from lightx2v_platform.ops.utils.staging import clear_staging_buffers, staging_buffer
 
 from ..packing import _get_process_group, cached_modality_runs, clear_modality_cache
-from ..packing import register_process_group as register_process_group
 
 
 def clear_magi2_runtime_caches() -> None:
@@ -32,9 +31,7 @@ def clear_magi2_runtime_caches() -> None:
 
 
 def _swiglu7_torch(x):
-    gate = x[..., ::2].float().clamp(max=SWIGLU7_LIMIT)
-    up = x[..., 1::2].float().clamp(-SWIGLU7_LIMIT, SWIGLU7_LIMIT)
-    return (gate * torch.sigmoid(SWIGLU7_ALPHA * gate) * (up + 1.0)).to(x.dtype)
+    return swiglu7_pair(x[..., ::2], x[..., 1::2]).to(x.dtype)
 
 
 @torch.library.custom_op("lightx2v_magi2::swiglu7_interleaved", mutates_args=())
@@ -65,10 +62,11 @@ def magi2_modality_linear_op(
     if num_modality == 1:
         return F.linear(x, weight)
     weight_3d = weight.view(num_modality, out_features, weight.shape[1])
-    if modality_ids.numel() == 1:
-        return F.linear(x, weight_3d[int(modality_ids[0])])
+    runs = cached_modality_runs(modality_ids)
+    if len(runs) == 1:
+        return F.linear(x, weight_3d[runs[0][2]])
     out = x.new_empty((*x.shape[:-1], out_features))
-    for start, count, modality in cached_modality_runs(modality_ids):
+    for start, count, modality in runs:
         out[start : start + count] = F.linear(x.narrow(0, start, count), weight_3d[modality])
     return out
 
@@ -492,3 +490,106 @@ def _magi2_ffa_block_attn_qkv_fake(
     sp_group_key: int,
 ) -> torch.Tensor:
     return qkv.new_empty((qkv.shape[0], num_q * head_dim))
+
+
+def _exchange(send, group):
+    recv = torch.empty_like(send)
+    dist.all_to_all_single(recv, send, group=group)
+    return recv
+
+
+def _to_heads(x, group):
+    if group is None:
+        return x
+    rows, heads, dim = x.shape
+    size = dist.get_world_size(group)
+    send = x.view(rows, size, heads // size, dim).transpose(0, 1).contiguous()
+    return _exchange(send, group).flatten(0, 1)
+
+
+def _to_rows(x, group):
+    if group is None:
+        return x
+    size = dist.get_world_size(group)
+    send = x.unflatten(0, (size, -1)).contiguous()
+    return _exchange(send, group).transpose(0, 1).flatten(1, 2)
+
+
+@torch.library.custom_op("lightx2v_magi2::sink_attention", mutates_args=())
+def sink_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, sinks: torch.Tensor, valid: int, group_key: int) -> torch.Tensor:
+    group = _get_process_group(group_key)
+    q, k, v = (_to_heads(t, group) for t in (q, k, v))
+    live = q[:valid], k[:valid], v[:valid]
+    result = flash_attention(*live, with_lse=True)
+    out, lse = torch_attention.attention_with_lse(*live) if result is None else result
+    # The published model applies sinks after rounding the attention output to BF16.
+    weight = torch.sigmoid(lse - sinks)
+    scaled = (out.float() * weight.unsqueeze(-1)).to(q.dtype)
+    if valid < q.size(0):
+        scaled = F.pad(scaled, (0, 0, 0, 0, 0, q.size(0) - valid))
+    return _to_rows(scaled, group)
+
+
+@sink_attention.register_fake
+def _sink_attention_fake(q, k, v, sinks, valid, group_key):
+    return torch.empty_like(q, memory_format=torch.contiguous_format)
+
+
+def _route(x, router, bias, top_k, scale):
+    heads, dim = x.shape[1:]
+    logits = torch.einsum("shd,hed->hse", x.float(), router.view(heads, -1, dim))
+    scores = logits.sigmoid()
+    ids = (scores + bias.view(heads, 1, -1)).topk(top_k, dim=-1).indices
+    probs = F.normalize(scores.gather(-1, ids), p=1, dim=-1, eps=ROUTE_NORM_EPS)
+    return probs * scale, ids
+
+
+@torch.library.custom_op("lightx2v_magi2::routed_experts", mutates_args=())
+def routed_experts(
+    x: torch.Tensor, router: torch.Tensor, bias: torch.Tensor, gate_up: torch.Tensor, down: torch.Tensor, top_k: int, scale: float, group_key: int, backend: str = "torch", chunk_size: int = 0
+) -> torch.Tensor:
+    group = _get_process_group(group_key)
+    x = _to_heads(x, group)
+    probs, ids = _route(x, router, bias, top_k, scale)
+    if backend == "grouped":
+        grouped_moe = get_grouped_moe(x)
+        if grouped_moe is None:
+            raise RuntimeError(f"Grouped MAGI-2 experts are unavailable on {x.device}")
+        return _to_rows(grouped_moe(x, ids, probs, gate_up, down, chunk_size), group)
+    experts = gate_up.size(0) // x.size(1)
+    out = torch.zeros_like(x, dtype=torch.float32)
+    for head in range(x.size(1)):
+        flat = ids[head].flatten()
+        order = flat.argsort(stable=True)
+        rows = order // top_k
+        weights = probs[head].flatten()[order]
+        packed = x[:, head].index_select(0, rows)
+        counts = torch.bincount(flat, minlength=experts).tolist()
+        for i, chunk in enumerate(packed.split(counts)):
+            if not chunk.numel():
+                continue
+            expert = head * experts + i
+            gate, up = gate_up[expert].chunk(2)
+            hidden = swiglu7_pair(F.linear(chunk, gate), F.linear(chunk, up)).to(x.dtype)
+            chunk.copy_(F.linear(hidden, down[expert]))
+        # Accumulate each token's experts in ascending order. Atomic index_add_ changes BF16 rounding between runs.
+        slots = rows.argsort(stable=True).view(-1, top_k)
+        for idx in slots.unbind(1):
+            out[:, head].add_(packed.index_select(0, idx).float() * weights[idx, None])
+    return _to_rows(out.to(x.dtype), group)
+
+
+@routed_experts.register_fake
+def _routed_experts_fake(x, router, bias, gate_up, down, top_k, scale, group_key, backend="torch", chunk_size=0):
+    return torch.empty_like(x)
+
+
+@torch.library.custom_op("lightx2v_magi2::expert_sum", mutates_args=())
+def expert_sum(routed: torch.Tensor, shared: torch.Tensor, specific: torch.Tensor) -> torch.Tensor:
+    # Round shared + specific to BF16 before adding the routed expert.
+    return routed + (shared + specific)
+
+
+@expert_sum.register_fake
+def _expert_sum_fake(routed, shared, specific):
+    return torch.empty_like(routed)

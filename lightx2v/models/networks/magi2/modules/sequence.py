@@ -5,7 +5,19 @@ import torch
 import torch.distributed as dist
 
 from ..magi2_packing import Magi2OfficialSequence, Magi2References, sinusoidal_embedding_1d_scaled
-from .layers import ForwardContext, Magi2FourierRope
+from .layers import Magi2FourierRope
+
+
+class ForwardContext:
+    """A rank's stable modality order for grouped projections and inverse order for attention."""
+
+    def __init__(self, modality: torch.Tensor, valid: int, local_rows):
+        self.modality = modality
+        groups = [local_rows[i] for i in range(3)]
+        self.perm = torch.cat(groups)
+        self.inv_perm = torch.argsort(self.perm)
+        self.sizes = [len(rows) for rows in groups]
+        self.valid = valid
 
 
 class Magi2Sequence(Magi2OfficialSequence):

@@ -9,14 +9,13 @@ import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 
-from lightx2v_platform.ops.activation import SWIGLU7_ALPHA, SWIGLU7_LIMIT, get_swiglu7
+from lightx2v_platform.ops.activation import get_swiglu7, swiglu7_pair
 from lightx2v_platform.ops.norm import get_mhc, get_unscaled_rms
 from lightx2v_platform.ops.norm.rms_norm import apply_modality_rms_norm
 
 from ..arch_config import Magi2PreviewArchConfig, Magi2RefinerArchConfig
-from ..packing import Magi2SegmentLayout, fourier_rope, freq_bands, local_rows, sinusoidal_embedding_1d
+from ..packing import Magi2SegmentLayout, _get_process_group, fourier_rope, freq_bands, local_rows, register_process_group, sinusoidal_embedding_1d
 from .kernels import (
-    _get_process_group,
     magi2_ep_moe_overlapped_op,
     magi2_fa3_sink_attn_qkv_op,
     magi2_ffa_block_attn_qkv_op,
@@ -24,19 +23,13 @@ from .kernels import (
     magi2_mhc_sinkhorn_mix_output_op,
     magi2_modality_linear_op,
     magi2_qkvg_linear_op,
-    register_process_group,
     swiglu7_interleaved,
 )
-
-# ---------------------------------------------------------------------------
-# Modality-Aware Linear & RMSNorm
-# ---------------------------------------------------------------------------
 
 
 class Magi2ModalityLinear(nn.Module):
     def __init__(self, in_features: int, out_features: int, *, num_modality: int = 1) -> None:
         super().__init__()
-        self.in_features = in_features
         self.out_features = out_features
         self.num_modality = num_modality
         self.weight = nn.Parameter(torch.empty(num_modality * out_features, in_features))
@@ -50,7 +43,6 @@ class Magi2ModalityLinear(nn.Module):
 class Magi2ModalityRMSNorm(nn.Module):
     def __init__(self, width: int, *, num_modality: int = 1, eps: float = 1e-6) -> None:
         super().__init__()
-        self.width = width
         self.num_modality = num_modality
         self.eps = eps
         # +1.0 offset is folded at checkpoint load time.
@@ -58,11 +50,6 @@ class Magi2ModalityRMSNorm(nn.Module):
 
     def forward(self, x: torch.Tensor, modality_ids: torch.Tensor | None = None, *, out_dtype: torch.dtype | None = None) -> torch.Tensor:
         return apply_modality_rms_norm(x, self.weight, num_modality=self.num_modality, modality_ids=modality_ids, eps=self.eps, out_dtype=out_dtype)
-
-
-# ---------------------------------------------------------------------------
-# Fourier 3D+1D RoPE & Timestep / Modality Adapters
-# ---------------------------------------------------------------------------
 
 
 class Magi2FourierRope(nn.Module):
@@ -182,14 +169,7 @@ class Magi2PostAdapter(nn.Module):
         return video, audio
 
 
-# ---------------------------------------------------------------------------
-# 4-Stream Manifold-Constrained Hyper-Connections (mHC) & MLPs
-# ---------------------------------------------------------------------------
-
-
 class Magi2MHC(nn.Module):
-    """Parameter container for 4-stream mHC; `Magi2PreviewBlock` executes via fused mHC custom ops."""
-
     def __init__(
         self,
         *,
@@ -215,49 +195,36 @@ class Magi2MHC(nn.Module):
         self.bias_post = nn.Parameter(torch.zeros(n, dtype=torch.float32))
         self.bias_res = nn.Parameter(torch.zeros(n, n, dtype=torch.float32))
 
+    def pre(self, streams, norm, out_norm, modality_ids):
+        return magi2_mhc_pre_norm_fused_op(
+            streams,
+            norm.weight,
+            self.phi_fused,
+            self.alpha_pre,
+            self.bias_pre,
+            self.matmul_scale,
+            norm.eps,
+            out_norm.weight,
+            out_norm.eps,
+            modality_ids,
+            norm.num_modality,
+            out_norm.num_modality,
+        )
 
-class Magi2MultiHeadRouter(nn.Module):
-    def __init__(
-        self,
-        *,
-        num_heads: int,
-        num_experts: int,
-        head_dim: int,
-        top_k: int,
-        route_scale: float,
-        score_func: str = "sigmoid",
-        route_norm: bool = True,
-    ) -> None:
-        super().__init__()
-        self.num_heads = num_heads
-        self.num_experts = num_experts
-        self.head_dim = head_dim
-        self.top_k = top_k
-        self.route_scale = route_scale
-        self.score_func = score_func
-        self.route_norm = route_norm
-
-        self.gate = nn.Parameter(torch.empty(num_heads * num_experts, head_dim, dtype=torch.float32))
-        self.register_buffer("expert_bias", torch.zeros(num_heads * num_experts, dtype=torch.float32), persistent=True)
-
-
-class Magi2MultiHeadExperts(nn.Module):
-    def __init__(
-        self,
-        *,
-        num_heads: int,
-        num_experts_per_head: int,
-        head_dim: int,
-        intermediate_size: int,
-    ) -> None:
-        super().__init__()
-        self.num_heads = num_heads
-        self.num_experts_per_head = num_experts_per_head
-        self.num_local_experts = num_heads * num_experts_per_head
-        self.head_dim = head_dim
-        self.intermediate_size = intermediate_size
-        self.w13_weight = nn.Parameter(torch.empty(self.num_local_experts, 2 * intermediate_size, head_dim))
-        self.w2 = nn.Parameter(torch.empty(self.num_local_experts, head_dim, intermediate_size))
+    def post(self, streams, output, h_post, h_res):
+        return magi2_mhc_sinkhorn_mix_output_op(
+            streams,
+            output,
+            h_post,
+            h_res,
+            self.alpha_post,
+            self.bias_post,
+            self.alpha_res,
+            self.bias_res,
+            self.matmul_scale,
+            self.sinkhorn_iters,
+            self.eps,
+        )
 
 
 class Magi2MultiHeadMoE(nn.Module):
@@ -278,36 +245,26 @@ class Magi2MultiHeadMoE(nn.Module):
         if hidden_size % num_heads:
             raise ValueError(f"hidden_size {hidden_size} must be divisible by num_heads {num_heads}")
         self.ep_group_key = register_process_group(ep_group)
-        self.ep_size = 1 if ep_group is None else dist.get_world_size(ep_group)
-        self.ep_rank = 0 if ep_group is None else dist.get_rank(ep_group)
-        if num_heads % self.ep_size:
-            raise ValueError(f"num_heads {num_heads} must be divisible by ep_size {self.ep_size}")
+        ep_size = 1 if ep_group is None else dist.get_world_size(ep_group)
+        if num_heads % ep_size:
+            raise ValueError(f"num_heads {num_heads} must be divisible by ep_size {ep_size}")
 
         self.num_heads = num_heads
         self.num_experts = num_experts
-        self.hidden_size = hidden_size
-        self.head_dim = hidden_size // num_heads
-        self.local_num_heads = num_heads // self.ep_size
+        head_dim = hidden_size // num_heads
+        self.local_num_heads = num_heads // ep_size
         self.top_k = top_k
         self.route_scale = route_scale
         self.score_func = score_func
         self.route_norm = route_norm
 
-        self.router = Magi2MultiHeadRouter(
-            num_heads=self.local_num_heads,
-            num_experts=num_experts,
-            head_dim=self.head_dim,
-            top_k=top_k,
-            route_scale=route_scale,
-            score_func=score_func,
-            route_norm=route_norm,
-        )
-        self.experts = Magi2MultiHeadExperts(
-            num_heads=self.local_num_heads,
-            num_experts_per_head=num_experts,
-            head_dim=self.head_dim,
-            intermediate_size=intermediate_size,
-        )
+        experts = self.local_num_heads * num_experts
+        self.router = nn.Module()
+        self.router.gate = nn.Parameter(torch.empty(experts, head_dim, dtype=torch.float32))
+        self.router.register_buffer("expert_bias", torch.zeros(experts, dtype=torch.float32))
+        self.experts = nn.Module()
+        self.experts.w13_weight = nn.Parameter(torch.empty(experts, 2 * intermediate_size, head_dim))
+        self.experts.w2 = nn.Parameter(torch.empty(experts, head_dim, intermediate_size))
 
 
 class Magi2MoEMLP(nn.Module):
@@ -394,11 +351,6 @@ class Magi2DenseMLP(nn.Module):
         return self.down_proj(h, modality_ids)
 
 
-# ---------------------------------------------------------------------------
-# Preview & Refiner Attention + Blocks
-# ---------------------------------------------------------------------------
-
-
 class Magi2SinkAttentionModule(nn.Module):
     def __init__(
         self,
@@ -427,28 +379,33 @@ class Magi2SinkAttentionModule(nn.Module):
         return sinks[self.sp_rank * h_local : (self.sp_rank + 1) * h_local]
 
 
-class Magi2PreviewAttention(nn.Module):
-    def __init__(self, config: Magi2PreviewArchConfig, *, num_modality: int, sp_group: dist.ProcessGroup | None = None) -> None:
+class Magi2Attention(nn.Module):
+    def __init__(self, config: Magi2PreviewArchConfig | Magi2RefinerArchConfig, num_modality: int):
         super().__init__()
         hidden = config.hidden_size
-        heads = config.num_attention_heads
-        kv_heads = config.num_query_groups
         self.head_dim = config.head_dim
-        self.num_heads = heads
-        self.num_kv_heads = kv_heads
-        self.q_size = heads * self.head_dim
-        self.kv_size = kv_heads * self.head_dim
-        self.qkv_out = self.q_size + 2 * self.kv_size
+        self.num_heads = config.num_attention_heads
+        self.num_kv_heads = config.num_query_groups
         self.num_modality = num_modality
-        self.hidden_size = hidden
-
+        self.qkv_out = (self.num_heads + 2 * self.num_kv_heads) * self.head_dim
         self.pre_norm = Magi2ModalityRMSNorm(hidden, num_modality=num_modality)
         self.linear_qkv = Magi2ModalityLinear(hidden, self.qkv_out, num_modality=num_modality)
         self.q_norm = Magi2ModalityRMSNorm(self.head_dim, num_modality=num_modality)
         self.k_norm = Magi2ModalityRMSNorm(self.head_dim, num_modality=num_modality)
-        self.linear_g = Magi2ModalityLinear(hidden, heads, num_modality=num_modality)
-        self.linear_proj = Magi2ModalityLinear(self.q_size, hidden, num_modality=num_modality)
-        self.attn = Magi2SinkAttentionModule(num_heads=heads, head_dim=self.head_dim, sink_token_num=config.sink_token_num, sp_group=sp_group)
+        self.linear_g = Magi2ModalityLinear(hidden, self.num_heads, num_modality=num_modality)
+        self.linear_proj = Magi2ModalityLinear(self.num_heads * self.head_dim, hidden, num_modality=num_modality)
+
+    def _project_qkv_gate(self, x, modality_ids):
+        if self.num_modality == 1:
+            qkvg = magi2_qkvg_linear_op(x, self.linear_qkv.weight, self.linear_g.weight)
+            return qkvg.split((self.qkv_out, self.num_heads), dim=-1)
+        return self.linear_qkv(x, modality_ids), self.linear_g(x, modality_ids)
+
+
+class Magi2PreviewAttention(Magi2Attention):
+    def __init__(self, config: Magi2PreviewArchConfig, *, num_modality: int, sp_group: dist.ProcessGroup | None = None) -> None:
+        super().__init__(config, num_modality)
+        self.attn = Magi2SinkAttentionModule(num_heads=self.num_heads, head_dim=self.head_dim, sink_token_num=config.sink_token_num, sp_group=sp_group)
 
     def forward(
         self,
@@ -460,15 +417,7 @@ class Magi2PreviewAttention(nn.Module):
         pre_normed: bool = False,
     ) -> torch.Tensor:
         normed = x if pre_normed else self.pre_norm(x, modality_ids)
-        if self.num_modality == 1:
-            qkv, gate = magi2_qkvg_linear_op(normed, self.linear_qkv.weight, self.linear_g.weight).split(
-                [self.qkv_out, self.num_heads],
-                dim=-1,
-            )
-        else:
-            qkv = self.linear_qkv(normed, modality_ids)
-            gate = self.linear_g(normed, modality_ids)
-
+        qkv, gate = self._project_qkv_gate(normed, modality_ids)
         out = magi2_fa3_sink_attn_qkv_op(
             qkv,
             gate,
@@ -500,10 +449,8 @@ class Magi2PreviewBlock(nn.Module):
         overlap_ep: bool = True,
     ) -> None:
         super().__init__()
-        self.num_stream = config.num_stream
         is_dense = layer_idx in config.mm_layers
         block_modality = config.num_modality if is_dense else 1
-        self.block_modality = block_modality
 
         self.mhc_norm = Magi2ModalityRMSNorm(config.num_stream * config.hidden_size, num_modality=block_modality)
         self.mhc_attn = Magi2MHC(num_stream=config.num_stream, hidden_size=config.hidden_size, alpha_init=config.mhc_alpha_init, sinkhorn_iters=config.mhc_sinkhorn_iters)
@@ -519,90 +466,20 @@ class Magi2PreviewBlock(nn.Module):
         modality_ids: torch.Tensor,
         used_tokens: int,
     ) -> torch.Tensor:
-        attn_in, h_post, h_res = magi2_mhc_pre_norm_fused_op(
-            streams,
-            self.mhc_norm.weight,
-            self.mhc_attn.phi_fused,
-            self.mhc_attn.alpha_pre,
-            self.mhc_attn.bias_pre,
-            self.mhc_attn.matmul_scale,
-            self.mhc_norm.eps,
-            self.attention.pre_norm.weight,
-            self.attention.pre_norm.eps,
-            modality_ids,
-            self.block_modality,
-            self.attention.num_modality,
-        )
-        attn_out = self.attention(
-            attn_in,
-            rope=rope,
-            modality_ids=modality_ids,
-            used_tokens=used_tokens,
-            pre_normed=True,
-        )
-        streams = magi2_mhc_sinkhorn_mix_output_op(
-            streams,
-            attn_out,
-            h_post,
-            h_res,
-            self.mhc_attn.alpha_post,
-            self.mhc_attn.bias_post,
-            self.mhc_attn.alpha_res,
-            self.mhc_attn.bias_res,
-            self.mhc_attn.matmul_scale,
-            self.mhc_attn.sinkhorn_iters,
-            self.mhc_attn.eps,
-        )
+        h, post, res = self.mhc_attn.pre(streams, self.mhc_norm, self.attention.pre_norm, modality_ids)
+        h = self.attention(h, rope=rope, modality_ids=modality_ids, used_tokens=used_tokens, pre_normed=True)
+        streams = self.mhc_attn.post(streams, h, post, res)
 
-        mlp_in, h_post, h_res = magi2_mhc_pre_norm_fused_op(
-            streams,
-            self.mhc_norm.weight,
-            self.mhc_mlp.phi_fused,
-            self.mhc_mlp.alpha_pre,
-            self.mhc_mlp.bias_pre,
-            self.mhc_mlp.matmul_scale,
-            self.mhc_norm.eps,
-            self.mlp.pre_norm.weight,
-            self.mlp.pre_norm.eps,
-            modality_ids,
-            self.block_modality,
-            self.mlp.pre_norm.num_modality,
-        )
-        mlp_out = self.mlp(mlp_in, modality_ids=modality_ids, pre_normed=True)
-        return magi2_mhc_sinkhorn_mix_output_op(
-            streams,
-            mlp_out,
-            h_post,
-            h_res,
-            self.mhc_mlp.alpha_post,
-            self.mhc_mlp.bias_post,
-            self.mhc_mlp.alpha_res,
-            self.mhc_mlp.bias_res,
-            self.mhc_mlp.matmul_scale,
-            self.mhc_mlp.sinkhorn_iters,
-            self.mhc_mlp.eps,
-        )
+        h, post, res = self.mhc_mlp.pre(streams, self.mhc_norm, self.mlp.pre_norm, modality_ids)
+        h = self.mlp(h, modality_ids=modality_ids, pre_normed=True)
+        return self.mhc_mlp.post(streams, h, post, res)
 
 
-class Magi2RefinerAttention(nn.Module):
+class Magi2RefinerAttention(Magi2Attention):
     def __init__(self, config: Magi2RefinerArchConfig, *, num_modality: int, sp_group: dist.ProcessGroup | None = None) -> None:
-        super().__init__()
-        hidden = config.hidden_size
-        self.head_dim = config.head_dim
-        self.num_heads = config.num_attention_heads
-        self.num_kv_heads = config.num_query_groups
-        self.num_modality = num_modality
+        super().__init__(config, num_modality)
         self.softmax_scale = self.head_dim**-0.5
         self.sp_group_key = register_process_group(sp_group)
-        qkv_out = (self.num_heads + 2 * self.num_kv_heads) * self.head_dim
-        self.qkv_out = qkv_out
-
-        self.pre_norm = Magi2ModalityRMSNorm(hidden, num_modality=num_modality)
-        self.linear_qkv = Magi2ModalityLinear(hidden, qkv_out, num_modality=num_modality)
-        self.q_norm = Magi2ModalityRMSNorm(self.head_dim, num_modality=num_modality)
-        self.k_norm = Magi2ModalityRMSNorm(self.head_dim, num_modality=num_modality)
-        self.linear_g = Magi2ModalityLinear(hidden, self.num_heads, num_modality=num_modality)
-        self.linear_proj = Magi2ModalityLinear(self.num_heads * self.head_dim, hidden, num_modality=num_modality)
 
     def forward(
         self,
@@ -614,15 +491,7 @@ class Magi2RefinerAttention(nn.Module):
         k_ranges: torch.Tensor,
     ) -> torch.Tensor:
         normed = self.pre_norm(x, modality_ids)
-        if self.num_modality == 1:
-            qkv, gate = magi2_qkvg_linear_op(normed, self.linear_qkv.weight, self.linear_g.weight).split(
-                [self.qkv_out, self.num_heads],
-                dim=-1,
-            )
-        else:
-            qkv = self.linear_qkv(normed, modality_ids)
-            gate = self.linear_g(normed, modality_ids)
-
+        qkv, gate = self._project_qkv_gate(normed, modality_ids)
         out = magi2_ffa_block_attn_qkv_op(
             qkv,
             gate,
@@ -661,18 +530,6 @@ class Magi2RefinerBlock(nn.Module):
     ) -> torch.Tensor:
         x = x + self.attention(x, rope=rope, modality_ids=modality_ids, q_ranges=q_ranges, k_ranges=k_ranges)
         return x + self.mlp(x, modality_ids=modality_ids)
-
-
-class ForwardContext:
-    """A rank's stable modality order for grouped projections and inverse order for attention."""
-
-    def __init__(self, modality: torch.Tensor, valid: int, local_rows):
-        self.modality = modality
-        groups = [local_rows[i] for i in range(3)]
-        self.perm = torch.cat(groups)
-        self.inv_perm = torch.argsort(self.perm)
-        self.sizes = [len(rows) for rows in groups]
-        self.valid = valid
 
 
 class GroupedLinear(nn.Module):
@@ -739,11 +596,6 @@ class RMSNorm(nn.Module):
         for rows, result, weight in zip(normed.split(sizes), out.split(sizes), self.weight.chunk(self.num_modality)):
             result.copy_(rows * weight)
         return _stream_cast(out, dtype)
-
-
-def swiglu7_pair(gate, linear):
-    gate = gate.float().clamp(max=SWIGLU7_LIMIT)
-    return gate * torch.sigmoid(SWIGLU7_ALPHA * gate) * (linear.float().clamp(-SWIGLU7_LIMIT, SWIGLU7_LIMIT) + 1)
 
 
 def swiglu7(x, fused=False):

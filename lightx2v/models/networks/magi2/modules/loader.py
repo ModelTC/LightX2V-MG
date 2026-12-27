@@ -9,23 +9,18 @@ import torch
 from safetensors import safe_open
 from torch import nn
 
-from lightx2v.common.offload.module_adapter import assign_module_tensor
+from lightx2v.common.offload.module_adapter import assign_module_tensor, module_tensors
 from lightx2v.models.networks.magi2.checkpoint_io import Magi2ExpertShard, _read_rows, is_preview_fp32_key, map_refiner_key, read_weight_map, stream_magi2_units
 
 
-def _named_tensors(model: nn.Module):
-    yield from model.named_parameters()
-    yield from model.named_buffers()
-
-
 def assert_magi2_fp32_params(model: nn.Module) -> None:
-    wrong = {name: tensor.dtype for name, tensor in _named_tensors(model) if is_preview_fp32_key(name) and tensor.dtype != torch.float32}
+    wrong = {name: tensor.dtype for name, tensor in module_tensors(model).items() if is_preview_fp32_key(name) and tensor.dtype != torch.float32}
     if wrong:
         raise ValueError(f"{type(model).__name__}: expected FP32 for sensitive tensors, got {wrong}")
 
 
 def _assert_full_coverage(model: nn.Module, loaded: set[str]) -> None:
-    required = {name for name, _ in _named_tensors(model)}
+    required = set(module_tensors(model))
     missing = sorted(required - loaded)
     if missing:
         raise ValueError(f"{type(model).__name__}: {len(missing)} checkpoint tensor(s) missing, first: {missing[:8]}")
@@ -76,7 +71,7 @@ def load_dit_weights_from_dir(
 
 def load_magi2_weights(model, checkpoint_dir, shard, device, *, offload_blocks, pin_memory, resident_block_indices=frozenset(), weight_group=None, preallocate_experts=False, pack_experts=False):
     """Read the distributed MAGI-2 weights in their native order and precision."""
-    from .kernels import register_process_group
+    from ..packing import register_process_group
     from .layers import GroupedLinear
 
     targets = model.state_dict()
