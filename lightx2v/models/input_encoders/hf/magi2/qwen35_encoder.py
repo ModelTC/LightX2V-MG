@@ -12,13 +12,13 @@ from concurrent.futures import ThreadPoolExecutor
 import torch
 import torch.distributed as dist
 from loguru import logger
-from safetensors import safe_open
 from transformers import AutoTokenizer
 from transformers.models.qwen3_5 import Qwen3_5TextConfig, Qwen3_5TextModel
 from transformers.models.qwen3_5.modeling_qwen3_5 import create_causal_mask, create_recurrent_attention_mask
 
 from lightx2v.common.offload.event_manager import EventSlotWeightAsyncStreamManager, record_stream
 from lightx2v.common.offload.module_adapter import NativeModuleBlockSlot, NativeModuleBlockSource
+from lightx2v.common.offload.safetensors_prefetch import staged_files
 from lightx2v.models.networks.magi2.checkpoint_io import read_weight_map
 from lightx2v_platform.base.global_var import AI_DEVICE
 
@@ -78,7 +78,7 @@ def pool_figure_embedding(
     return prompt_embeds.new_zeros(prompt_embeds.shape[-1])
 
 
-def load_qwen_state(model, weight_map, map_key, load_workers):
+def load_qwen_state(model, weight_map, map_key, load_workers, *, direct_io_workers=0):
     required_keys = model.state_dict().keys()
     by_shard: dict[str, list[tuple[str, str]]] = defaultdict(list)
     for src_key, path in weight_map.items():
@@ -90,7 +90,8 @@ def load_qwen_state(model, weight_map, map_key, load_workers):
     def read_shard(item: tuple[str, list[tuple[str, str]]]) -> dict[str, torch.Tensor]:
         path, entries = item
         out: dict[str, torch.Tensor] = {}
-        with safe_open(path, framework="pt") as handle:
+        readers = min(4, direct_io_workers)
+        with staged_files([path], readers=readers) as open_file, open_file(path, framework="pt") as handle:
             for src, dst in entries:
                 out[dst] = handle.get_tensor(src)
         return out

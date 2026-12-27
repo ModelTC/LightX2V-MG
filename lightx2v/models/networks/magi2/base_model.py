@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import gc
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 from typing import Any
 
 import torch
@@ -402,7 +402,7 @@ class Magi2BaseModel(BaseTransformerModel):
 
             get_block_offload_backend().prepare()
 
-        for uname, unit_dict in stream_magi2_units(
+        units = stream_magi2_units(
             checkpoint_dir=self.model_path,
             mode=self._loader_mode,
             arch_config=self.arch_config,
@@ -413,44 +413,48 @@ class Magi2BaseModel(BaseTransformerModel):
             adapters_on_device=self.adapters_on_device if self._use_hybrid else None,
             pin_cpu=self.pin_cpu_weights,
             pin_expert_down_blocks=self.config.get("pin_expert_down_blocks", 0),
+            direct_io_workers=self.config.get("magi2_direct_io_workers", 0),
+            sp_group=self.sp_group,
             max_workers=int(self.config.get("load_workers", self.config.get("magi2_load_workers", 8))),
             stacked=self.stacked,
             linear_group=self.linear_group,
-        ):
-            if uname == "pre_adapter":
-                self.pre_weight.load(unit_dict)
-            elif uname == "post_adapter":
-                self.post_weight.load(unit_dict)
-            elif uname.startswith("blocks."):
-                block_idx = int(uname.split(".", 1)[1])
-                expand_modality_weights(self.transformer_weights.blocks[block_idx], unit_dict)
-                if self.cpu_offload_block_contiguous and block_idx in mm_offload_set:
-                    self._load_contiguous_streamed_block(
-                        block_idx,
-                        unit_dict,
-                        family="mm",
-                        template_idx=mm_template,
-                        device_slots=self.transformer_weights.offload_mm_block_cuda_buffers,
-                        family_layouts=family_layouts,
-                    )
-                elif self.cpu_offload_block_contiguous and block_idx in main_offload_set:
-                    self._load_contiguous_streamed_block(
-                        block_idx,
-                        unit_dict,
-                        family="main",
-                        template_idx=main_template,
-                        device_slots=self.transformer_weights.offload_main_block_cuda_buffers,
-                        family_layouts=family_layouts,
-                    )
-                else:
-                    if not self._dynamic_slots:
-                        with self._device_ctx():
-                            if block_idx == mm_template and self.transformer_weights.offload_mm_block_cuda_buffers is not None:
-                                self.transformer_weights.offload_mm_block_cuda_buffers.load(unit_dict)
-                            if block_idx == main_template and self.transformer_weights.offload_main_block_cuda_buffers is not None:
-                                self.transformer_weights.offload_main_block_cuda_buffers.load(unit_dict)
-                    self.transformer_weights.blocks[block_idx].load(unit_dict)
-            del unit_dict
+        )
+        with closing(units):
+            for uname, unit_dict in units:
+                if uname == "pre_adapter":
+                    self.pre_weight.load(unit_dict)
+                elif uname == "post_adapter":
+                    self.post_weight.load(unit_dict)
+                elif uname.startswith("blocks."):
+                    block_idx = int(uname.split(".", 1)[1])
+                    expand_modality_weights(self.transformer_weights.blocks[block_idx], unit_dict)
+                    if self.cpu_offload_block_contiguous and block_idx in mm_offload_set:
+                        self._load_contiguous_streamed_block(
+                            block_idx,
+                            unit_dict,
+                            family="mm",
+                            template_idx=mm_template,
+                            device_slots=self.transformer_weights.offload_mm_block_cuda_buffers,
+                            family_layouts=family_layouts,
+                        )
+                    elif self.cpu_offload_block_contiguous and block_idx in main_offload_set:
+                        self._load_contiguous_streamed_block(
+                            block_idx,
+                            unit_dict,
+                            family="main",
+                            template_idx=main_template,
+                            device_slots=self.transformer_weights.offload_main_block_cuda_buffers,
+                            family_layouts=family_layouts,
+                        )
+                    else:
+                        if not self._dynamic_slots:
+                            with self._device_ctx():
+                                if block_idx == mm_template and self.transformer_weights.offload_mm_block_cuda_buffers is not None:
+                                    self.transformer_weights.offload_mm_block_cuda_buffers.load(unit_dict)
+                                if block_idx == main_template and self.transformer_weights.offload_main_block_cuda_buffers is not None:
+                                    self.transformer_weights.offload_main_block_cuda_buffers.load(unit_dict)
+                        self.transformer_weights.blocks[block_idx].load(unit_dict)
+                del unit_dict
 
         if self.cpu_offload_block_contiguous:
             if mm_offload_set and "mm" not in family_layouts:

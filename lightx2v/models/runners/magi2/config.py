@@ -207,6 +207,16 @@ def load_config(deployment_config: dict) -> dict:
     if arch.num_attention_heads % seq_p_size != 0 or arch.num_query_groups % seq_p_size != 0:
         raise ValueError(f"MAGI-2 seq_p_size ({seq_p_size}) must divide num_attention_heads ({arch.num_attention_heads}) and num_query_groups ({arch.num_query_groups})")
 
+    workers = config.get("magi2_direct_io_workers", 0)
+    if type(workers) is not int or workers < 0:
+        raise ValueError("magi2_direct_io_workers must be a non-negative integer")
+    if workers:
+        pin = config.get("magi2_pin_cpu_weights", config.get("pin_cpu_memory" if stacked else "pin_cpu_weights", False))
+        if config.get("cpu_offload") and not pin:
+            raise ValueError("Direct checkpoint prefetch requires pinned offload weights to release temporary shared mappings")
+        if seq_p_size > int(os.environ.get("LOCAL_WORLD_SIZE", seq_p_size)):
+            raise ValueError("Shared checkpoint prefetch requires a node-local sequence parallel group")
+
     if stacked:
         if parallel.get("ep_size", seq_p_size) != seq_p_size:
             raise ValueError("Grouped MAGI-2 requires the same Ulysses SP and EP group")

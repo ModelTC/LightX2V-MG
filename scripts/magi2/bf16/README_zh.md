@@ -90,6 +90,12 @@ prompt=$(cd /path/to/MAGI-2-main && python -c 'from inference.prompt_enhancement
 python scripts/magi2/server/post_magi2_t2av.py --seconds 2 --prompt "$prompt" --output enhanced.mp4
 ```
 
+### 冷启动与数值复现
+
+单机 Linux 上可在正式版配置中加入 `"magi2_direct_io_workers": 8`。默认值为 0，使用 safetensors 默认读取。开启后，SP 组首个进程使用直接 I/O 预读整片，组内其他进程按原有行范围读取共享副本。每组需要额外预留两份最大 DiT 分片的主机内存，正式版约 50 GiB。Qwen 由首个进程单独加载。使用 CPU 卸载时，DiT 权重需开启锁页。缺少直接 I/O 或共享映射支持时使用原文件读取。
+
+复现旧版 BF16 样例时，应保持 `moe_backend`、`attention_backend`、`fused_ops` 和解码配置一致。该预设的音频位置时钟为 43.066，FP32 矩阵乘法设为 `highest`。原生 H100 预设沿用 44100/1024 和 `high`。单卡分窗解码与并行解码的像素取整和 AAC 尾部处理不同。
+
 ## MAGI-2 Preview
 
 在所选脚本中修改 `lightx2v_path`、`model_path` 和 `CUDA_VISIBLE_DEVICES`。以下命令使用仓库相对路径，也可使用脚本的绝对路径。

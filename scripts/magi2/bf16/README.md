@@ -90,6 +90,12 @@ prompt=$(cd /path/to/MAGI-2-main && python -c 'from inference.prompt_enhancement
 python scripts/magi2/server/post_magi2_t2av.py --seconds 2 --prompt "$prompt" --output enhanced.mp4
 ```
 
+### Cold start and reproducibility
+
+For a single Linux host, set `"magi2_direct_io_workers": 8` in the release preset to try direct I/O. The default of 0 keeps the safetensors reader. The first rank in each SP group prefetches a shard and the other ranks read their usual row slices from the shared copy. Reserve two additional DiT shards of host memory per group, about 50 GiB for the release checkpoint. The first rank loads Qwen separately. CPU offload requires pinned DiT weights for this option. Unsupported direct reads or inaccessible shared mappings fall back to the original file.
+
+Match `moe_backend`, `attention_backend`, `fused_ops` and the decoder settings when reproducing BF16 results. These presets use 43.066 for audio positions and `highest` for FP32 matrix multiplication. Native H100 presets keep 44100/1024 and `high`. Windowed single-device and parallel decoding differ in pixel rounding and how they trim the final AAC packet.
+
 ## MAGI-2 Preview
 
 Set `lightx2v_path`, `model_path`, and `CUDA_VISIBLE_DEVICES` in the selected script. Commands below use repository-relative paths; absolute script paths also work.

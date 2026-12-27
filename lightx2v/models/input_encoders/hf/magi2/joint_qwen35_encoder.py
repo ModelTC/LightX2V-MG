@@ -151,6 +151,7 @@ class Magi2JointQwen35Encoder(Qwen35EncoderBase):
         cpu_offload: bool = True,
         pin_cpu_weights: bool = True,
         load_workers: int = 4,
+        direct_io_workers: int = 0,
         quant_scheme: str | None = None,
         devices: int = 1,
     ) -> None:
@@ -174,9 +175,9 @@ class Magi2JointQwen35Encoder(Qwen35EncoderBase):
 
         if self.is_src_rank:
             self.processor = AutoProcessor.from_pretrained(checkpoint_dir, local_files_only=True)
-            self._load_rank0_model(load_workers=load_workers)
+            self._load_rank0_model(load_workers=load_workers, direct_io_workers=direct_io_workers)
 
-    def _load_rank0_model(self, *, load_workers: int) -> None:
+    def _load_rank0_model(self, *, load_workers: int, direct_io_workers: int) -> None:
         with open(os.path.join(self.checkpoint_dir, "config.json"), encoding="utf-8") as f:
             raw_cfg = json.load(f)
 
@@ -201,7 +202,7 @@ class Magi2JointQwen35Encoder(Qwen35EncoderBase):
             model = Qwen3_5Model(cfg)
             fp8_weights = _install_fp8_linears(model, weight_map, self.quant_scheme) if self.quant_scheme else set()
 
-        state = load_qwen_state(model, weight_map, _map_qwen_key, load_workers)
+        state = load_qwen_state(model, weight_map, _map_qwen_key, load_workers, direct_io_workers=direct_io_workers)
         target_device = torch.device("cpu") if self.cpu_offload or self.devices > 1 else self.device
         for k in list(state.keys()):
             t = state.pop(k)
@@ -209,8 +210,11 @@ class Magi2JointQwen35Encoder(Qwen35EncoderBase):
                 raise ValueError(f"Qwen checkpoint dtype {t.dtype} for {k} does not match text_encoder_quant_scheme={self.quant_scheme}")
             # Slot copies must retain the FP8 weights and the corresponding FP32 scales.
             dtype = torch.float32 if k.endswith(".weight_scale") else self.param_dtype
-            t = t.to(device=target_device, dtype=torch.float8_e4m3fn if k in fp8_weights else dtype)
-            if self.cpu_offload and self.pin_cpu_weights and k.startswith("language_model.layers."):
+            pin = self.cpu_offload and self.pin_cpu_weights and k.startswith("language_model.layers.")
+            # A small CPU tensor view would keep its entire prefetched shard alive.
+            copy = direct_io_workers > 0 and target_device.type == "cpu" and not pin
+            t = t.to(device=target_device, dtype=torch.float8_e4m3fn if k in fp8_weights else dtype, copy=copy)
+            if pin:
                 t = t.pin_memory()
             state[k] = t
 

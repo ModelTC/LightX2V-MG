@@ -107,6 +107,7 @@ class Magi2Runner(Magi2BaseRunner):
             quant_scheme=self.config.get("text_encoder_quant_scheme"),
             pin_cpu_weights=self.config.get("pin_cpu_memory", self.config["pin_cpu_weights"]),
             devices=self.config.get("text_encoder_devices", 1),
+            direct_io_workers=self.config.get("magi2_direct_io_workers", 0),
         )
         if self._rank0_codec:
             if self.is_main_process:
