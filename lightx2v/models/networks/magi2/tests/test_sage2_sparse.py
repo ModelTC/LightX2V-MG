@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import torch
+
 from lightx2v.models.networks.magi2 import checkpoint_io, kernels
 from lightx2v.models.runners.magi2 import config
 

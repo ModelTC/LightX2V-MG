@@ -81,3 +81,36 @@ class MluFlashAttnWeight(AttnWeightTemplate):
             compute_dtype=compute_dtype,
         )
         return x.reshape(total_seqlen, -1)
+
+
+def flash_attention(q, k, v, scale=None, *, with_lse=False, **kwargs):
+    if scale is None:
+        scale = q.size(-1) ** -0.5
+        q, k, v = q.contiguous(), k.contiguous(), v.contiguous()
+    # CNNL requires contiguous sequence rows within each KV head for block sparsity.
+    if "q2k_block_idx" in kwargs:
+        k, v = (x.transpose(0, 1).contiguous()[None].transpose(1, 2) for x in (k, v))
+    else:
+        k, v = k[None], v[None]
+    result = tmo.flash_attention(
+        q=q[None],
+        k=k,
+        v=v,
+        out=None,
+        cu_seq_lens_q=None,
+        cu_seq_lens_kv=None,
+        alibi_slope=None,
+        attn_bias=None,
+        max_seq_len_q=len(q),
+        max_seq_len_kv=k.size(1),
+        softmax_scale=scale,
+        is_causal=False,
+        compute_dtype=q.dtype,
+        out_dtype=q.dtype,
+        return_lse=with_lse,
+        **kwargs,
+    )
+    if with_lse:
+        out, lse = result
+        return out[0], lse[0].T
+    return result[0]

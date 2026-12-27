@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Chunked expert routing and FP32 combination for MAGI-2."""
+"""Chunked expert routing and FP32 combination for multi-head MoE."""
 
 import torch
 import triton

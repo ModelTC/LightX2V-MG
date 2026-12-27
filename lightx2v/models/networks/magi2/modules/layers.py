@@ -9,7 +9,8 @@ import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 
-from lightx2v_platform.ops.magi2 import get_op
+from lightx2v_platform.ops.activation import SWIGLU7_ALPHA, SWIGLU7_LIMIT, get_swiglu7
+from lightx2v_platform.ops.norm import get_mhc, get_unscaled_rms
 
 from ..arch_config import Magi2PreviewArchConfig, Magi2RefinerArchConfig
 from ..packing import Magi2SegmentLayout, fourier_rope, freq_bands, local_rows, sinusoidal_embedding_1d
@@ -703,7 +704,7 @@ class GroupedLinear(nn.Module):
 
 
 def unscaled_rms(x, eps=1e-6, *, fused=False):
-    op = get_op(x, "unscaled_rms") if fused else None
+    op = get_unscaled_rms(x) if fused else None
     if op is not None:
         return op(x, eps)
     x = x.float()
@@ -747,12 +748,12 @@ class RMSNorm(nn.Module):
 
 
 def swiglu7_pair(gate, linear):
-    gate = gate.float().clamp(max=7.0)
-    return gate * torch.sigmoid(1.702 * gate) * (linear.float().clamp(-7.0, 7.0) + 1)
+    gate = gate.float().clamp(max=SWIGLU7_LIMIT)
+    return gate * torch.sigmoid(SWIGLU7_ALPHA * gate) * (linear.float().clamp(-SWIGLU7_LIMIT, SWIGLU7_LIMIT) + 1)
 
 
 def swiglu7(x, fused=False):
-    op = get_op(x, "swiglu7") if fused else None
+    op = get_swiglu7(x) if fused else None
     if op is not None:
         return op(x, interleaved=False)
     return swiglu7_pair(*x.chunk(2, dim=-1))
@@ -775,9 +776,9 @@ class HyperConnection(nn.Module):
         pre, post, residual = logits.split((n, n, n * n), dim=-1)
         mix = residual.view(len(s), n, n).softmax(dim=-1) + 1e-12
         weights = _stream_cast(pre.sigmoid(), s.dtype)
-        op = get_op(s, "mix_streams") if self.fused else None
-        if op is not None:
-            mix, x = op(s, weights, mix)
+        mhc = get_mhc(s) if self.fused else None
+        if mhc is not None:
+            mix, x = mhc.mix_streams(s, weights, mix)
         else:
             for _ in range(20):
                 mix = mix / (mix.sum(-2, keepdim=True) + 1e-12)
@@ -786,8 +787,8 @@ class HyperConnection(nn.Module):
         return _stream_cast(2 * post.sigmoid(), s.dtype), _stream_cast(mix, s.dtype), _stream_cast(x, s.dtype)
 
     def post(self, s, out, post, mix):
-        op = get_op(s, "merge_streams") if self.fused else None
-        if op is not None:
-            return op(s, out, post, mix)
+        mhc = get_mhc(s) if self.fused else None
+        if mhc is not None:
+            return mhc.merge_streams(s, out, post, mix)
         spread = torch.einsum("tn,tc->tnc", post.float(), out.float())
         return _stream_cast(torch.bmm(mix.float(), s.float()) + spread, s.dtype)

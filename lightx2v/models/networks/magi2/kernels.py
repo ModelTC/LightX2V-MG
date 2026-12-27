@@ -13,8 +13,14 @@ import triton
 import triton.language as tl
 from torch.utils.weak import WeakTensorKeyDictionary
 
-from lightx2v_platform.ops.magi2 import ROUTE_NORM_EPS, SWIGLU7_ALPHA, SWIGLU7_LIMIT
-from lightx2v_platform.ops.magi2.cuda_kernels import (
+from lightx2v_platform.ops.a2a.nvidia.ulysses_qkv import (
+    _qknorm_rope_pack_kernel,
+    _unpack_out_gate_kernel,
+    _unpack_qkv_kernel,
+)
+from lightx2v_platform.ops.activation import SWIGLU7_ALPHA, SWIGLU7_LIMIT
+from lightx2v_platform.ops.mm import w8a8
+from lightx2v_platform.ops.moe.nvidia.ranked_moe import (
     _GL_BK,
     _GL_BN,
     _GL_STAGES,
@@ -23,19 +29,18 @@ from lightx2v_platform.ops.magi2.cuda_kernels import (
     _down_bf16_kernel,
     _ensure_triton_allocator,
     _gluon_up_ok,
+    _route_tokens_kernel,
+    clear_gate_cache,
+    get_gate_bf16x3,
+)
+from lightx2v_platform.ops.moe.nvidia.ranked_moe import split_bf16x3 as magi2_split_bf16x3  # noqa: F401
+from lightx2v_platform.ops.moe.routed import ROUTE_NORM_EPS
+from lightx2v_platform.ops.norm.nvidia.mhc import (
     _mhc_mix_input_rmsnorm_kernel,
     _mhc_mix_output_kernel,
     _mhc_rmsnorm_proj_kernel,
     _mhc_sinkhorn_post_kernel,
-    _qknorm_rope_pack_kernel,
-    _route_tokens_kernel,
-    _unpack_out_gate_kernel,
-    _unpack_qkv_kernel,
-    clear_gate_cache,
-    get_gate_bf16x3,
 )
-from lightx2v_platform.ops.magi2.cuda_kernels import magi2_split_bf16x3 as magi2_split_bf16x3
-from lightx2v_platform.ops.mm import w8a8
 
 from . import sage2_dispatch, torch_ops
 from .packing import _get_process_group, cached_modality_runs, clear_modality_cache

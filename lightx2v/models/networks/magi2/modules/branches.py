@@ -6,8 +6,8 @@ import torch.distributed as dist
 import torch.nn.functional as F
 from torch import nn
 
-from lightx2v_platform.ops.magi2 import ROUTE_NORM_EPS, get_op
-from lightx2v_platform.ops.magi2.attention import flash_attention
+from lightx2v_platform.ops.attn.flash_attention import flash_attention
+from lightx2v_platform.ops.moe.routed import ROUTE_NORM_EPS, get_grouped_moe
 
 from . import torch_attention
 from .kernels import _get_process_group, magi2_fa3_sink_attn_qkv_op, register_process_group
@@ -142,7 +142,7 @@ def _routed_experts(
     x = _to_heads(x, group)
     probs, ids = _route(x, router, bias, top_k, scale)
     if backend == "grouped":
-        grouped_moe = get_op(x, "grouped_moe")
+        grouped_moe = get_grouped_moe(x)
         if grouped_moe is None:
             raise RuntimeError(f"Grouped MAGI-2 experts are unavailable on {x.device}")
         return _to_rows(grouped_moe(x, ids, probs, gate_up, down, chunk_size), group)

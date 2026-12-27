@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Grouped MAGI-2 experts on Hopper, with native [gate; up] checkpoint rows."""
+"""Grouped SwiGLU7 experts on Hopper with separate gate and up rows."""
 
 from functools import partial
 
@@ -9,7 +9,7 @@ import triton.language as tl
 from triton.language.extra.cuda import libdevice
 from triton.tools.tensor_descriptor import TensorDescriptor
 
-from .grouped_moe import run_grouped_moe
+from ..grouped_moe import run_grouped_moe
 
 
 @triton.jit

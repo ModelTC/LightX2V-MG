@@ -83,11 +83,11 @@ def load_magi2_weights(model, checkpoint_dir, shard, device, *, offload_blocks, 
     pinned_experts = {}
     packed = {}
     if pack_experts:
-        from lightx2v_platform.ops.magi2 import get_op
+        from lightx2v_platform.ops.offload import get_expert_unpacker
 
         from .packed_expert import PackedExpert
 
-        if not offload_blocks or not pin_memory or get_op(torch.empty(0, device=device), "unpack_expert") is None:
+        if not offload_blocks or not pin_memory or get_expert_unpacker(torch.device(device)) is None:
             raise ValueError("magi2_pack_experts requires pinned block offload and a backend with unpack_expert")
 
     if (preallocate_experts or pack_experts) and offload_blocks and pin_memory:

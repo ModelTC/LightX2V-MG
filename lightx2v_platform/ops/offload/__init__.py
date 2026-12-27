@@ -4,6 +4,7 @@ from importlib import import_module
 
 from lightx2v_platform.base import global_var
 from lightx2v_platform.ops.offload.template import TorchBlockOffload
+from lightx2v_platform.ops.utils.backend import triton_platform
 from lightx2v_platform.registry_factory import PLATFORM_DEVICE_REGISTER
 
 # Key by platform identity, not the torch device type shared by other vendors.
@@ -37,3 +38,10 @@ def get_transposed_weight_copy():
     """Optional H2D override for a transposed view of a contiguous CPU matrix."""
     platform = PLATFORM_DEVICE_REGISTER[global_var.PLATFORM]
     return getattr(platform, "copy_transposed_weight_to_device", None)
+
+
+def get_expert_unpacker(device):
+    if triton_platform(device) == "cambricon_mlu":
+        from .cambricon_mlu import unpack_expert
+
+        return unpack_expert
