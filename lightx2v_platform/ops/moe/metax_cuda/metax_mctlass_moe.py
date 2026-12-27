@@ -69,8 +69,7 @@ class MetaxMctlassFusedMoE(FusedMoETemplate):
         self.input_size = int(fc1_weight.shape[2])
         self.intermediate_size = int(fc2_weight.shape[2])
         self.output_size = int(fc2_weight.shape[1])
-        self._mctlass_moe_gemm, self._align_op, self._sum_op = _load_metax_moe_ops()
-        self._kernel_block_sizes = {}
+        self._gemm = MctlassExpertGemm(self.num_experts)
 
     @property
     def weight_device(self):
@@ -79,6 +78,63 @@ class MetaxMctlassFusedMoE(FusedMoETemplate):
     @property
     def weight_dtype(self):
         return self.grouped_fc1_weight.dtype
+
+    @torch.no_grad()
+    def apply(
+        self,
+        input: torch.Tensor,
+        token_selected_experts: torch.Tensor,
+        token_final_scales: torch.Tensor,
+        output: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if token_selected_experts.dtype not in {torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64}:
+            raise TypeError(f"token_selected_experts must have an integer dtype, got {token_selected_experts.dtype}")
+        if not token_final_scales.is_floating_point():
+            raise TypeError(f"token_final_scales must have a floating-point dtype, got {token_final_scales.dtype}")
+
+        input, token_selected_experts, token_final_scales = normalize_fused_moe_inputs(input, token_selected_experts, token_final_scales)
+        if not input.is_cuda:
+            raise ValueError(f"MetaX MCTlass fused MoE requires CUDA input, got {input.device}")
+        if input.shape[1] != self.input_size:
+            raise ValueError(f"input hidden size must be {self.input_size}, got {input.shape[1]}")
+        if input.device != self.weight_device:
+            raise ValueError(f"input and MetaX MCTlass fused MoE weights must be on the same device, got input={input.device} and weights={self.weight_device}")
+        if input.dtype != torch.bfloat16:
+            raise TypeError(f"MetaX MCTlass fused MoE supports only torch.bfloat16 input; got {input.dtype}. Use a BF16 model or moe_backend='torch_expert_loop'")
+
+        top_k = token_selected_experts.shape[1]
+        if top_k < 1 or top_k > self.num_experts:
+            raise ValueError(f"top_k must be between 1 and {self.num_experts}, got {top_k}")
+        output_shape = (input.shape[0], self.output_size)
+        validate_fused_moe_output(output, shape=output_shape, dtype=input.dtype, device=input.device)
+        result = output if output is not None else torch.empty(output_shape, dtype=input.dtype, device=input.device)
+        if input.shape[0] == 0:
+            return result
+
+        stage1_output, layout = self._gemm(input, self.grouped_fc1_weight, token_selected_experts, token_final_scales, top_k, bias=self.grouped_fc1_bias)
+        hidden = F.gelu(stage1_output, approximate="none").reshape(-1, self.intermediate_size).contiguous()
+        del stage1_output
+        stage2_output, _ = self._gemm(
+            hidden,
+            self.grouped_fc2_weight,
+            token_selected_experts,
+            token_final_scales,
+            1,
+            layout=layout,
+            bias=self.grouped_fc2_bias,
+            mul_routed_weight=True,
+        )
+        self._gemm.sum(stage2_output, result)
+        return result
+
+
+class MctlassExpertGemm:
+    """Grouped BF16 projection with reusable routing for the second expert projection."""
+
+    def __init__(self, num_experts: int):
+        self.num_experts = num_experts
+        self._mctlass_moe_gemm, self._align_op, self.sum = _load_metax_moe_ops()
+        self._kernel_block_sizes = {}
 
     def _get_kernel_block_size(
         self,
@@ -147,129 +203,33 @@ class MetaxMctlassFusedMoE(FusedMoETemplate):
         )
         return sorted_token_ids, expert_ids, num_tokens_post_padded
 
-    def _run_grouped_gemm(
-        self,
-        input: torch.Tensor,
-        weight: torch.Tensor,
-        output: torch.Tensor,
-        bias: torch.Tensor | None,
-        routing_weights: torch.Tensor,
-        sorted_token_ids: torch.Tensor,
-        expert_ids: torch.Tensor,
-        num_tokens_post_padded: torch.Tensor,
-        top_k: int,
-        mul_routed_weight: bool,
-    ) -> None:
+    def __call__(self, x, weight, ids, scales, top_k, *, layout=None, bias=None, mul_routed_weight=False):
+        output = x.new_empty((*ids.shape, weight.size(1)))
+        stage = "stage-1" if layout is None else "stage-2"
+        block = self._get_kernel_block_size(x, weight, output, top_k, mul_routed_weight, stage)
+        if layout is None or block != layout[0]:
+            layout = block, self._align_routes(ids, block)
+        tokens, experts, padded = layout[1]
         self._mctlass_moe_gemm(
-            input.shape[0],
+            x.shape[0],
             weight.shape[1],
-            input.shape[1],
+            x.shape[1],
             self.num_experts,
-            sorted_token_ids.numel(),
+            tokens.numel(),
             top_k,
-            input,
+            x,
             weight,
             output,
             None,
             None,
             bias,
-            routing_weights,
-            sorted_token_ids,
-            expert_ids,
-            num_tokens_post_padded,
+            scales.reshape(-1, top_k),
+            tokens,
+            experts,
+            padded,
             mul_routed_weight,
         )
-
-    @torch.no_grad()
-    def apply(
-        self,
-        input: torch.Tensor,
-        token_selected_experts: torch.Tensor,
-        token_final_scales: torch.Tensor,
-        output: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        if token_selected_experts.dtype not in {torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64}:
-            raise TypeError(f"token_selected_experts must have an integer dtype, got {token_selected_experts.dtype}")
-        if not token_final_scales.is_floating_point():
-            raise TypeError(f"token_final_scales must have a floating-point dtype, got {token_final_scales.dtype}")
-
-        input, token_selected_experts, token_final_scales = normalize_fused_moe_inputs(input, token_selected_experts, token_final_scales)
-        if not input.is_cuda:
-            raise ValueError(f"MetaX MCTlass fused MoE requires CUDA input, got {input.device}")
-        if input.shape[1] != self.input_size:
-            raise ValueError(f"input hidden size must be {self.input_size}, got {input.shape[1]}")
-        if input.device != self.weight_device:
-            raise ValueError(f"input and MetaX MCTlass fused MoE weights must be on the same device, got input={input.device} and weights={self.weight_device}")
-        if input.dtype != torch.bfloat16:
-            raise TypeError(f"MetaX MCTlass fused MoE supports only torch.bfloat16 input; got {input.dtype}. Use a BF16 model or moe_backend='torch_expert_loop'")
-
-        top_k = token_selected_experts.shape[1]
-        if top_k < 1 or top_k > self.num_experts:
-            raise ValueError(f"top_k must be between 1 and {self.num_experts}, got {top_k}")
-        output_shape = (input.shape[0], self.output_size)
-        validate_fused_moe_output(output, shape=output_shape, dtype=input.dtype, device=input.device)
-        result = output if output is not None else torch.empty(output_shape, dtype=input.dtype, device=input.device)
-        if input.shape[0] == 0:
-            return result
-
-        stage1_output = torch.empty(
-            (input.shape[0], top_k, self.intermediate_size),
-            dtype=input.dtype,
-            device=input.device,
-        )
-        stage1_block_size = self._get_kernel_block_size(
-            input,
-            self.grouped_fc1_weight,
-            stage1_output,
-            top_k,
-            False,
-            "stage-1",
-        )
-        sorted_token_ids, expert_ids, num_tokens_post_padded = self._align_routes(token_selected_experts, stage1_block_size)
-        self._run_grouped_gemm(
-            input,
-            self.grouped_fc1_weight,
-            stage1_output,
-            self.grouped_fc1_bias,
-            token_final_scales,
-            sorted_token_ids,
-            expert_ids,
-            num_tokens_post_padded,
-            top_k,
-            False,
-        )
-
-        hidden = F.gelu(stage1_output, approximate="none").reshape(-1, self.intermediate_size).contiguous()
-        del stage1_output
-        stage2_output = torch.empty(
-            (input.shape[0], top_k, self.output_size),
-            dtype=input.dtype,
-            device=input.device,
-        )
-        stage2_block_size = self._get_kernel_block_size(
-            hidden,
-            self.grouped_fc2_weight,
-            stage2_output,
-            1,
-            True,
-            "stage-2",
-        )
-        if stage2_block_size != stage1_block_size:
-            sorted_token_ids, expert_ids, num_tokens_post_padded = self._align_routes(token_selected_experts, stage2_block_size)
-        self._run_grouped_gemm(
-            hidden,
-            self.grouped_fc2_weight,
-            stage2_output,
-            self.grouped_fc2_bias,
-            token_final_scales.reshape(-1, 1),
-            sorted_token_ids,
-            expert_ids,
-            num_tokens_post_padded,
-            1,
-            True,
-        )
-        self._sum_op(stage2_output, result)
-        return result
+        return output, layout
 
 
-__all__ = ["MetaxMctlassFusedMoE"]
+__all__ = ["MctlassExpertGemm", "MetaxMctlassFusedMoE"]
