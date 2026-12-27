@@ -11,6 +11,8 @@ from collections import defaultdict
 from collections.abc import MutableMapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, fields
+from functools import lru_cache
+from types import MappingProxyType
 from typing import Any, Iterator
 
 import torch
@@ -368,6 +370,12 @@ def infer_magi2_preview_arch(shapes: dict[str, tuple[int, ...]]) -> dict[str, An
     return arch
 
 
+@lru_cache(maxsize=1)
+def _preview_arch(checkpoint_dir: str) -> MappingProxyType[str, Any]:
+    # Config resolution and model validation inspect the same shard headers.
+    return MappingProxyType(infer_magi2_preview_arch(checkpoint_shapes(checkpoint_dir)))
+
+
 def load_magi2_resized_meta(checkpoint_dir: str, config: dict | None = None) -> dict[str, Any]:
     candidates: list[str] = []
     if config and config.get("arch_json"):
@@ -383,7 +391,7 @@ def load_magi2_resized_meta(checkpoint_dir: str, config: dict | None = None) -> 
 
 
 def resolve_preview_arch_config(checkpoint_dir: str, config: dict | None = None) -> Magi2PreviewArchConfig:
-    inferred = infer_magi2_preview_arch(checkpoint_shapes(checkpoint_dir))
+    inferred = _preview_arch(checkpoint_dir)
     valid_fields = {f.name for f in fields(Magi2PreviewArchConfig)}
     kwargs: dict[str, Any] = {k: v for k, v in inferred.items() if k in valid_fields}
 
@@ -416,7 +424,7 @@ def resolve_preview_arch_config(checkpoint_dir: str, config: dict | None = None)
 
 
 def check_magi2_preview_arch(arch_config: Magi2PreviewArchConfig | Magi2RefinerArchConfig, checkpoint_dir: str) -> None:
-    inferred = infer_magi2_preview_arch(checkpoint_shapes(checkpoint_dir))
+    inferred = _preview_arch(checkpoint_dir)
     mismatched = [
         f"{field}: config {getattr(arch_config, field)!r}, checkpoint {value!r}"
         for field, value in inferred.items()
