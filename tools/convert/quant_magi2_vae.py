@@ -40,7 +40,7 @@ def quantize_vae_weights(state: dict[str, torch.Tensor]) -> int:
         axis = 1 if transposed else 0
         channels = tensor.movedim(axis, 0)
         matrix = channels.flatten(1).to(dtype=torch.float32, copy=True)
-        quantized, scale = quantize(matrix, device="cpu")
+        quantized, scale = quantize(matrix, device="cpu", limit=torch.finfo(torch.float8_e4m3fn).max)
         state[key] = quantized.view(channels.shape).movedim(0, axis).contiguous()
         scale_shape = [1] * tensor.ndim
         scale_shape[axis] = tensor.shape[axis]
