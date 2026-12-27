@@ -5,7 +5,7 @@ from contextlib import contextmanager
 
 import torch
 
-from lightx2v.models.audio_encoders.hf.magi2.module_ear_vae import EarVAE
+from lightx2v.models.audio_encoders.hf.magi2 import load_magi2_ear_vae
 from lightx2v.models.input_encoders.hf.magi2.joint_encoder import JointEncoder
 from lightx2v.models.input_encoders.hf.magi2.references import first_frame, load_audio, parse_groups, reference_image, reference_video
 from lightx2v.models.video_encoders.hf.magi2.base_vae import BaseTurboVAE, BaseWanVAE, video_pixels
@@ -27,7 +27,12 @@ class Magi2Conditions:
             self.wan.compile_encoder()
             if config["video_decoder"] == "wan":
                 self.wan.compile_decoder()
-        self.audio = EarVAE(config["audio_vae_ckpt"], config["audio_latent_stats_path"]).to(vae_device)
+        self.audio = load_magi2_ear_vae(
+            model_dir=config["audio_vae_ckpt"],
+            stats_path=config["audio_latent_stats_path"],
+            device=device,
+            cpu_offload=self.offload,
+        )
         self.turbo = BaseTurboVAE(config["turbo_vae_ckpt"], device).to(vae_device) if config["video_decoder"] == "turbo" else None
 
     @contextmanager
@@ -67,8 +72,7 @@ class Magi2Conditions:
                 images = [self._encode_video(reference_image(path)) for path in image_paths]
                 videos = [self._encode_video(reference_video(path)) for path in video_paths]
         if audio_paths:
-            with self._active(self.audio) as vae:
-                audios = [vae.encode(load_audio(path, own_track).to(self.device)).cpu() for path, own_track in audio_paths]
+            audios = self.audio.encode_many(load_audio(path, own_track) for path, own_track in audio_paths)
         return dict(text=text, first_frame=image, audio_parents=parents, ref_images=images, ref_videos=videos, ref_audios=audios)
 
     @torch.inference_mode()
@@ -83,5 +87,4 @@ class Magi2Conditions:
 
     @torch.inference_mode()
     def decode_audio(self, audio):
-        with self._active(self.audio) as vae:
-            return vae.decode(audio.to(self.device)).float().cpu()
+        return self.audio.decode(audio)

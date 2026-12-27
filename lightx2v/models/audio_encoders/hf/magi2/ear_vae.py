@@ -5,7 +5,8 @@ from __future__ import annotations
 
 import math
 import os
-from functools import reduce
+from collections.abc import Iterable
+from contextlib import contextmanager
 
 import torch
 import torch.nn.functional as F
@@ -13,15 +14,11 @@ from einops import rearrange
 from loguru import logger
 from safetensors.torch import load_file
 from torch import nn
-from torch.nn.utils import weight_norm
+from torch.nn.utils import remove_weight_norm, weight_norm
 
 from lightx2v.models.networks.magi2.vae_quant import restore_vae_weights
 from lightx2v_platform.base.global_var import AI_DEVICE
-
-try:
-    from flash_attn import flash_attn_func as _flash_attn_func
-except ImportError:
-    _flash_attn_func = None
+from lightx2v_platform.ops.magi2.attention import flash_attention
 
 torch_device_module = getattr(torch, AI_DEVICE)
 
@@ -124,29 +121,16 @@ class EarRotaryEmbedding(nn.Module):
         inv_freq = 1.0 / (base ** (torch.arange(0, dim, 2).float() / dim))
         self.register_buffer("inv_freq", inv_freq)
 
-    @torch.amp.autocast("cuda", enabled=False)
     def forward_from_seq_len(self, seq_len: int) -> torch.Tensor:
         t = torch.arange(seq_len, device=self.inv_freq.device, dtype=torch.float32)
-        freqs = torch.einsum("i , j -> i j", t, self.inv_freq)
-        return torch.cat((freqs, freqs), dim=-1)
+        return torch.outer(t, self.inv_freq).repeat(1, 2)
 
 
-def _rotate_half(x: torch.Tensor) -> torch.Tensor:
-    x = rearrange(x, "... (j d) -> ... j d", j=2)
-    x1, x2 = x.unbind(dim=-2)
-    return torch.cat((-x2, x1), dim=-1)
-
-
-@torch.amp.autocast("cuda", enabled=False)
 def _apply_rotary_pos_emb(t: torch.Tensor, freqs: torch.Tensor) -> torch.Tensor:
-    out_dtype = t.dtype
-    dtype = reduce(torch.promote_types, (t.dtype, freqs.dtype, torch.float32))
-    rot_dim, seq_len = freqs.shape[-1], t.shape[-2]
-    freqs, t = freqs.to(dtype), t.to(dtype)
-    freqs = freqs[-seq_len:, :]
-    t_rot, t_unrot = t[..., :rot_dim], t[..., rot_dim:]
-    t_rot = (t_rot * freqs.cos()) + (_rotate_half(t_rot) * freqs.sin())
-    return torch.cat((t_rot.to(out_dtype), t_unrot.to(out_dtype)), dim=-1)
+    rot, tail = t.split((freqs.size(-1), t.size(-1) - freqs.size(-1)), dim=-1)
+    a, b = rot.chunk(2, dim=-1)
+    rotated = rot * freqs.cos() + torch.cat((-b, a), dim=-1) * freqs.sin()
+    return torch.cat((rotated, tail), dim=-1)
 
 
 class EarLayerNorm(nn.Module):
@@ -190,19 +174,14 @@ class EarAttention(nn.Module):
     def forward(self, x: torch.Tensor, rotary_pos_emb: torch.Tensor) -> torch.Tensor:
         q, k, v = self.to_qkv(x).chunk(3, dim=-1)
         q, k, v = (rearrange(t, "b n (h d) -> b h n d", h=self.num_heads) for t in (q, k, v))
-        dtype = q.dtype
-        freqs = rotary_pos_emb.to(torch.float32)
-        q = _apply_rotary_pos_emb(q.to(torch.float32), freqs).to(dtype)
-        k = _apply_rotary_pos_emb(k.to(torch.float32), freqs).to(dtype)
+        q = _apply_rotary_pos_emb(q.float(), rotary_pos_emb).half()
+        k = _apply_rotary_pos_emb(k.float(), rotary_pos_emb).half()
+        v = v.half()
 
-        if _flash_attn_func is not None and x.is_cuda:
-            qf, kf, vf = (rearrange(t, "b h n d -> b n h d").to(torch.float16) for t in (q, k, v))
-            out = _flash_attn_func(qf, kf, vf).to(dtype=x.dtype)
-            out = rearrange(out, "b n h d -> b n (h d)")
-        else:
-            out = F.scaled_dot_product_attention(q.to(torch.float16), k.to(torch.float16), v.to(torch.float16)).to(dtype=x.dtype)
-            out = rearrange(out, "b h n d -> b n (h d)")
-        return self.to_out(out)
+        out = flash_attention(*(t[0].transpose(0, 1) for t in (q, k, v))) if x.size(0) == 1 else None
+        if out is None:
+            out = F.scaled_dot_product_attention(q, k, v).transpose(1, 2)
+        return self.to_out(out.reshape_as(x).to(x.dtype))
 
 
 class EarTransformerBlock(nn.Module):
@@ -301,15 +280,21 @@ class Magi2EarVAE:
         self.vae = EAR_VAE()
 
         weights_path = _resolve_ear_vae_weights(model_dir)
-        state = torch.load(weights_path, map_location="cpu", weights_only=False)
-        use_fp8_linears = torch.device(device).type == "cuda" and any(weight.ndim == 2 and weight.dtype == torch.float8_e4m3fn for weight in state.values())
+        state = torch.load(weights_path, map_location="cpu", weights_only=True)
+        is_cuda = torch.device(device).type == "cuda"
+        use_fp8_linears = is_cuda and any(weight.ndim == 2 and weight.dtype == torch.float8_e4m3fn for weight in state.values())
         restore_vae_weights(state, keep_fp8_linears=use_fp8_linears)
         if use_fp8_linears:
             _prepare_fp8_linears(self.vae, state)
         self.vae.load_state_dict(state, strict=True)
         del state
 
+        # Match the official CUDA reduction order and release each folded weight before offload.
+        norm_device = device if is_cuda else "cpu"
         target_device = torch.device("cpu") if cpu_offload else device
+        for layer in self.vae.modules():
+            if isinstance(layer, (nn.Conv1d, nn.ConvTranspose1d)):
+                remove_weight_norm(layer.to(norm_device)).to(target_device)
         self.vae.to(target_device).eval().requires_grad_(False)
 
         stats = load_file(stats_path)
@@ -322,31 +307,37 @@ class Magi2EarVAE:
         self.mean = self.mean.to(target)
         self.std = self.std.to(target)
 
-    @torch.no_grad()
-    def encode(self, waveform: torch.Tensor) -> torch.Tensor:
-        """`[2, S]` float32 stereo 44.1 kHz waveform -> `[S // 1024, 64]` normalized latents on CPU."""
-        if self.cpu_offload:
-            self._move(self.device)
+    @contextmanager
+    def _active(self):
         try:
-            latents = self.vae.encode(waveform[None].float().to(self.device))
-            return ((latents - self.mean) / self.std)[0].T.contiguous().cpu()
+            if self.cpu_offload:
+                self._move(self.device)
+            yield
         finally:
             if self.cpu_offload:
                 self._move(torch.device("cpu"))
                 torch_device_module.empty_cache()
 
+    def encode(self, waveform: torch.Tensor) -> torch.Tensor:
+        """[2, S] stereo waveform to [S // 1024, 64] normalized latents on CPU."""
+        return self.encode_many((waveform,))[0]
+
+    @torch.no_grad()
+    def encode_many(self, waveforms: Iterable[torch.Tensor]) -> list[torch.Tensor]:
+        """Keep the codec on device across references of different lengths."""
+        results = []
+        with self._active():
+            for waveform in waveforms:
+                latents = self.vae.encode(waveform[None].to(self.device, torch.float32))
+                results.append(((latents - self.mean) / self.std)[0].T.contiguous().cpu())
+        return results
+
     @torch.no_grad()
     def decode(self, latents: torch.Tensor) -> torch.Tensor:
-        """`[A, 64]` normalized latents -> `[2, A * 1024]` float32 stereo 44.1 kHz waveform on CPU."""
-        if self.cpu_offload:
-            self._move(self.device)
-        try:
-            z = latents.T[None].float().to(self.device) * self.std + self.mean
+        """[A, 64] normalized latents to [2, A * 1024] stereo audio on CPU."""
+        with self._active():
+            z = latents.T[None].to(self.device, torch.float32) * self.std + self.mean
             return self.vae.decode(z)[0].float().cpu()
-        finally:
-            if self.cpu_offload:
-                self._move(torch.device("cpu"))
-                torch_device_module.empty_cache()
 
 
 def load_magi2_ear_vae(

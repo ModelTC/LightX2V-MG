@@ -168,7 +168,7 @@ class Magi2Runner(Magi2BaseRunner):
             ref_audios = []
             if audios:
                 codec = self._get_audio_vae()
-                ref_audios = [codec.encode(torch.from_numpy(load_reference_audio(path, own_track=own))) for path, own in zip(audios, own_track)]
+                ref_audios = codec.encode_many(torch.from_numpy(load_reference_audio(path, own_track=own)) for path, own in zip(audios, own_track))
 
             ref_images = []
             ref_videos = []
