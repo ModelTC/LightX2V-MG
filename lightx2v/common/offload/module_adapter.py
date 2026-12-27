@@ -114,7 +114,10 @@ class NativeModuleBlockSlot:
             value = source[name]
             if value.shape != target.shape or value.dtype != target.dtype:
                 raise ValueError(f"Native block slot shape/dtype mismatch: {name}")
-            target.copy_(value, non_blocking=True)
+            if isinstance(value, torch.Tensor):
+                target.copy_(value, non_blocking=True)
+            else:
+                value.copy_to(target)
 
 
 class NativeModuleBlockSource:

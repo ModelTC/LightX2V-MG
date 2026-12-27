@@ -438,8 +438,10 @@ class Magi2DiTBase(nn.Module, BaseTransformerInfer):
     @staticmethod
     def _log_param_summary(name: str, model: nn.Module) -> None:
         gpu_bytes = 0
-        cpu_bytes = 0
+        cpu_bytes = sum(weight.nbytes for group in getattr(model, "_packed_experts", {}).values() for weight in group.values())
         for t in module_tensors(model).values():
+            if t.is_meta:
+                continue
             nbytes = t.numel() * t.element_size()
             if t.device.type == "cpu":
                 cpu_bytes += nbytes

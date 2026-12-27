@@ -30,6 +30,27 @@ The grouped MoE kernel uses 16384 tokens per head and chunk. Set `moe_chunk_size
 
 The example runs 16 Euler steps at 1280×720. The one-second request produces 26 frames at 25 fps and stereo audio at 44.1 kHz. To fix the first frame, edit the script to use `--task i2av` with `--image_path`. See the [MAGI-2 guide](../../magi2/modules/README.md) for reference groups.
 
+### Sharding and lossless expert transfers
+
+For MAGI-2 on eight MLU590s, set `parallel.shard_linear` to `true` to keep one row shard of each shared BF16 linear weight per rank. Each layer gathers the full matrix over the sequence group before the original matrix multiplication. The expert partitions stay unchanged.
+
+To reduce host transfers further, set `magi2_pack_experts` to `true` at the top level. This requires pinned block offload. During loading, each worker packs its offloaded BF16 expert matrices into pinned buffers. The prefetch stream restores the original bits in the existing device slots before each layer runs. Resident experts stay in BF16. Packing adds one-time CPU work and takes precedence over `magi2_preallocate_experts` for the offloaded matrices.
+
+Both settings are optional. Leave them unset to use the standard preset. To try both with a separate configuration file, run the following from the repository root after setting the model path and CPU affinity.
+
+```bash
+python - <<'PY'
+import json
+from pathlib import Path
+
+config = json.loads(Path("configs/platforms/mlu/magi2_8gpu.json").read_text())
+config["parallel"]["shard_linear"] = True
+config["magi2_pack_experts"] = True
+Path("magi2_packed.json").write_text(json.dumps(config, indent=2))
+PY
+MAGI2_CONFIG="$PWD/magi2_packed.json" bash scripts/platforms/mlu/run_magi2_8card.sh
+```
+
 ## MAGI-2 Preview
 
 Point `model_path` to the Preview checkpoint. The [Preview configuration](../../../configs/platforms/mlu/magi2_preview_8gpu.json) uses CFG2, SP4, EP4 and stage offload. The first stage produces a low-resolution clip. The Refiner then increases spatial and temporal resolution.

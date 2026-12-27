@@ -99,8 +99,8 @@ def _load_base_config(deployment: dict) -> dict:
     chunk = config.get("moe_chunk_size", 0)
     if type(chunk) is not int or chunk < 0:
         raise ValueError("moe_chunk_size must be a non-negative integer")
-    if parallel.get("shard_linear") and (sp == 1 or config["cpu_offload"]):
-        raise ValueError("shard_linear requires resident weights and seq_p_size > 1")
+    if parallel.get("shard_linear") and (sp == 1 or (config["cpu_offload"] and config.get("offload_granularity") != "block")):
+        raise ValueError("shard_linear requires seq_p_size > 1 and resident weights or block offload")
     devices = config.get("text_encoder_devices", 1)
     if type(devices) is not int or devices < 1:
         raise ValueError("text_encoder_devices must be a positive integer")

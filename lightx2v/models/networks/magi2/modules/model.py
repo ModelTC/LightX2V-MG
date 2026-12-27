@@ -106,17 +106,25 @@ class Magi2Model(Magi2DiTBase):
         budget = float(config.get("magi2_block_resident_gb", 0)) if by_block else 0
         if budget > 0:
             adapter_bytes = sum(t.nbytes for adapter in (self.pre_adapter, self.post_adapter) for t in adapter.state_dict().values())
-            block_bytes = {i: sum(t.nbytes for t in block.state_dict().values()) for i, block in enumerate(self.blocks)}
+            group_size = shard.ep_size if parallel.get("shard_linear") else 1
+
+            def local_bytes(t):
+                if t.ndim == 2 and t.dtype == torch.bfloat16:
+                    return t.nbytes // group_size
+                return t.nbytes
+
+            block_bytes = {i: sum(map(local_bytes, block.state_dict().values())) for i, block in enumerate(self.blocks)}
             resident, _ = self._select_block_offload_residency(budget, adapter_bytes, block_bytes)
             self._log_block_offload_plan(budget, adapter_bytes, block_bytes, resident, pin_cpu_weights=pin_weights)
 
-        load_magi2_weights(
+        self._packed_experts = load_magi2_weights(
             self,
             config["base_ckpt"],
             shard,
             adapter_device,
             offload_blocks=by_block,
             pin_memory=pin_weights,
+            pack_experts=config.get("magi2_pack_experts", False),
             preallocate_experts=config.get("magi2_preallocate_experts", False),
             resident_block_indices=resident,
             weight_group=sp_group if parallel.get("shard_linear") else None,
@@ -132,6 +140,15 @@ class Magi2Model(Magi2DiTBase):
             resident_block_indices=resident,
         )
         self._log_param_summary(f"base (sp=ep={shard.ep_size})", self)
+
+    def _ensure_block_runner(self):
+        if self._block_runner is not None:
+            return
+        super()._ensure_block_runner()
+        if self._packed_experts:
+            for pool in self._block_runner.pools:
+                for index, source in pool.sources.items():
+                    source.tensors.update(self._packed_experts.get(index, {}))
 
     def infer_block(self, block, state, rope, ctx):
         return block(state, rope, ctx)

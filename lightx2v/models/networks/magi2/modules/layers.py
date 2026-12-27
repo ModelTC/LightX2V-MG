@@ -14,6 +14,7 @@ from lightx2v_platform.ops.magi2 import get_op
 from ..arch_config import Magi2PreviewArchConfig, Magi2RefinerArchConfig
 from ..packing import Magi2SegmentLayout, fourier_rope, freq_bands, local_rows, sinusoidal_embedding_1d
 from .kernels import (
+    _get_process_group,
     magi2_ep_moe_overlapped_op,
     magi2_fa3_sink_attn_qkv_op,
     magi2_ffa_block_attn_qkv_op,
@@ -685,13 +686,13 @@ class GroupedLinear(nn.Module):
         self.num_modality = num_modality
         self.out_features = out_features
         self.weight = nn.Parameter(torch.empty(num_modality * out_features, in_features, dtype=dtype))
-        self.weight_group = None
+        self.weight_group_key = 0
 
     def forward(self, x, sizes=None):
         weights = self.weight
-        if self.weight_group is not None:
+        if self.weight_group_key:
             weights = x.new_empty((self.num_modality * self.out_features, self.weight.size(1)), dtype=self.weight.dtype)
-            dist.all_gather_into_tensor(weights, self.weight, group=self.weight_group)
+            dist.all_gather_into_tensor(weights, self.weight, group=_get_process_group(self.weight_group_key))
         if self.num_modality == 1:
             return F.linear(x, weights)
         out = x.new_empty(len(x), self.out_features)

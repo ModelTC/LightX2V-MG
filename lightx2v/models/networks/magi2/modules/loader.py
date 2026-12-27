@@ -74,17 +74,31 @@ def load_dit_weights_from_dir(
     return model.eval()
 
 
-def load_magi2_weights(model, checkpoint_dir, shard, device, *, offload_blocks, pin_memory, resident_block_indices=frozenset(), weight_group=None, preallocate_experts=False):
+def load_magi2_weights(model, checkpoint_dir, shard, device, *, offload_blocks, pin_memory, resident_block_indices=frozenset(), weight_group=None, preallocate_experts=False, pack_experts=False):
     """Read the distributed MAGI-2 weights in their native order and precision."""
+    from .kernels import register_process_group
     from .layers import GroupedLinear
 
     targets = model.state_dict()
     pinned_experts = {}
-    if preallocate_experts and offload_blocks and pin_memory:
+    packed = {}
+    if pack_experts:
+        from lightx2v_platform.ops.magi2 import get_op
+
+        from .packed_expert import PackedExpert
+
+        if not offload_blocks or not pin_memory or get_op(torch.empty(0, device=device), "unpack_expert") is None:
+            raise ValueError("magi2_pack_experts requires pinned block offload and a backend with unpack_expert")
+
+    if (preallocate_experts or pack_experts) and offload_blocks and pin_memory:
         # Reserve the rank-local expert shards before checkpoint reads fill the local NUMA node.
         for name, target in targets.items():
             if name.endswith((".W_gate_up", ".W_down")) and int(name.split(".", 2)[1]) not in resident_block_indices:
-                pinned_experts[name] = torch.empty_like(target, device="cpu", pin_memory=True)
+                if pack_experts:
+                    _, index, key = name.split(".", 2)
+                    packed.setdefault(int(index), {})[key] = PackedExpert(target.shape)
+                else:
+                    pinned_experts[name] = torch.empty_like(target, device="cpu", pin_memory=True)
 
     by_file = defaultdict(list)
     for source, path in read_weight_map(checkpoint_dir).items():
@@ -101,7 +115,7 @@ def load_magi2_weights(model, checkpoint_dir, shard, device, *, offload_blocks, 
                     module = model.get_submodule(name.removesuffix(".weight"))
                     if not isinstance(module, GroupedLinear) or target.size(0) % shard.ep_size:
                         raise ValueError(f"Cannot shard {source} across {shard.ep_size} ranks")
-                    module.weight_group = weight_group
+                    module.weight_group_key = register_process_group(weight_group)
                     count = target.size(0) // shard.ep_size
                     rows = (shard.ep_rank * count, (shard.ep_rank + 1) * count)
                     target = target[:count]
@@ -110,6 +124,12 @@ def load_magi2_weights(model, checkpoint_dir, shard, device, *, offload_blocks, 
                     raise ValueError(f"{source}: checkpoint {tensor.shape} {tensor.dtype}, expected {target.shape} {target.dtype}")
                 if not offload_blocks or not name.startswith("blocks.") or int(name.split(".", 2)[1]) in resident_block_indices:
                     tensor = tensor.to(device)
+                elif pack_experts and name.endswith((".W_gate_up", ".W_down")):
+                    # Keep the meta parameter as the slot schema. Only encoded CPU data is retained.
+                    _, index, key = name.split(".", 2)
+                    packed[int(index)][key].encode(tensor)
+                    loaded.add(name)
+                    continue
                 if name in pinned_experts:
                     tensor = pinned_experts.pop(name).copy_(tensor)
                 elif pin_memory and tensor.device.type == "cpu":
@@ -117,3 +137,4 @@ def load_magi2_weights(model, checkpoint_dir, shard, device, *, offload_blocks, 
                 assign_module_tensor(model, name, tensor)
                 loaded.add(name)
     _assert_full_coverage(model, loaded)
+    return packed
