@@ -30,7 +30,11 @@ The examples use 16 steps and save 720p clips under `save_results/`. The text ex
 
 The eight-card launcher uses [SP8, EP8 and block offload](../../../configs/platforms/metax/magi2_8gpu.json). Install FlashAttention 2, Triton, `mcoplib` and `mctlassEx` builds matching your MACA and MetaX PyTorch versions. Use the checkpoint layout above and `transformers==5.17.0`. To compare against the per-expert implementation, set `moe_backend` to `torch`.
 
-The C500 configuration leaves the DiT weights in pageable host memory. Pinning all 142 GiB per rank exceeded the host allocation limit on the test machine. The first step may read weights from disk.
+On eight 64 GiB C500s, the 1-second 720p preset budgets 56 GiB per card for DiT weights and two prefetch slots (`magi2_block_resident_gb`). Four dense blocks and ten MoE blocks stay on each card. The other 26 blocks transfer 95.85 GiB per rank per step. The host pinned allocator used about 828 GiB across eight ranks in this configuration. Only DiT weights are pinned (`magi2_pin_cpu_weights=true`, `pin_cpu_memory=false`).
+
+The launcher exposes one physical GPU per process before MACA starts, preserving the original ranks and distributing pinned mappings across devices. Set `MAGI2_SINGLE_DEVICE=0` to keep the full device list visible. Keep `magi2_prefetch_wait_on_host=true` with pinned offload on C500. The host waits for the current slot while the next copy can overlap computation.
+
+For longer clips, lower the budget to leave room for activations. This increases host memory use. To restore pageable offload, set `magi2_block_resident_gb=0`, `magi2_pin_cpu_weights=false` and `magi2_prefetch_wait_on_host=false`.
 
 ```bash
 MAGI2_MODEL_PATH=/path/to/MAGI-2 bash scripts/platforms/metax/run_magi2_8card.sh

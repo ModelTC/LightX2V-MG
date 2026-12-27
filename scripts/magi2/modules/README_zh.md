@@ -30,7 +30,11 @@ bash scripts/magi2/modules/run_magi2_i2av_8gpu.sh
 
 8 卡启动脚本使用 [SP8、EP8 和逐层卸载](../../../configs/platforms/metax/magi2_8gpu.json)。在沐曦 PyTorch 环境中安装匹配 MACA 的 FlashAttention 2、Triton、`mcoplib` 和 `mctlassEx`。保留上述目录结构和 `transformers==5.17.0`。可将 `moe_backend` 改为 `torch` 对照逐专家计算。
 
-C500 配置使用可分页的主机内存存放 DiT 权重。测试机上每个进程需要约 142 GiB，全量锁页会导致分配失败。首步推理可能需要从磁盘读取权重。
+8 张 64 GiB C500 生成 1 秒 720p 视频时，每卡给 DiT 权重和两个预取槽预留 56 GiB（`magi2_block_resident_gb`）。4 个稠密层和 10 个 MoE 层常驻，每卡每步搬运其余 26 层的 95.85 GiB 权重。计入分配取整，8 个进程合计约需 828 GiB 锁页内存。`magi2_pin_cpu_weights=true`、`pin_cpu_memory=false` 仅给 DiT 权重锁页。
+
+启动脚本在 MACA 初始化前为每个进程单独指定一张可见卡，保留原有 rank，让各卡分担锁页映射。设置 `MAGI2_SINGLE_DEVICE=0` 可恢复所有卡可见。C500 使用锁页卸载时请保持 `magi2_prefetch_wait_on_host=true`，让主机等当前槽就绪后再提交计算，下一槽仍可并行预取。
+
+生成长视频时请下调显存预算，给激活留出空间，主机内存用量会相应增加。恢复普通内存逐层卸载时，设置 `magi2_block_resident_gb=0`、`magi2_pin_cpu_weights=false` 和 `magi2_prefetch_wait_on_host=false`。
 
 ```bash
 MAGI2_MODEL_PATH=/path/to/MAGI-2 bash scripts/platforms/metax/run_magi2_8card.sh
