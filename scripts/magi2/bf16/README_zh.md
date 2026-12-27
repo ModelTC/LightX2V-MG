@@ -53,7 +53,7 @@ MAGI2_MODEL_PATH=/path/to/MAGI-2 bash scripts/platforms/metax/run_magi2_8card.sh
 - `moe_backend=grouped` 使用平台分组专家。每个本地专家头一次最多处理 `moe_chunk_size` 个 token，0 表示整段处理。较小值可降低显存峰值。设为 `torch` 可使用逐专家实现。
 - `attention_backend=fused` 复用融合 QKV、RoPE 和注意力路径。`fused_ops` 控制 mHC 和 SwiGLU7。通用对照配置使用 `auto`、`false` 和 `moe_backend=torch`。
 
-MLU590 的单机正式版和 Preview 请参阅 [MLU 配置](../../platforms/mlu/MAGI2.md)。
+MLU590 正式版使用[启动脚本](../../platforms/mlu/run_magi2_8card.sh)。
 
 ### 服务和参考素材
 

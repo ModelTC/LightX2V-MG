@@ -6,7 +6,7 @@ Run from the LightX2V repository root with 8 GPUs, PyTorch 2.11+, Triton 3.6+ an
 
 ## Multi-platform inference
 
-Use `--model_cls magi2` for the release or `--model_cls magi2-preview` for Preview. Both load weights through WeightModule. See the [BF16 presets and migration guide](bf16/README.md) and [MLU590 launchers](../platforms/mlu/MAGI2.md).
+Use `--model_cls magi2` for the release or `--model_cls magi2-preview` for Preview. Both load weights through WeightModule. See the [BF16 presets and migration guide](bf16/README.md).
 
 ## Download weights
 

@@ -6,7 +6,7 @@
 
 ## 多平台推理
 
-正式版使用 `--model_cls magi2`，Preview 使用 `--model_cls magi2-preview`。两者都通过 WeightModule 加载权重，详见[多平台 BF16 配置与旧配置迁移](bf16/README_zh.md)和 [MLU590 启动脚本](../platforms/mlu/MAGI2.md)。
+正式版使用 `--model_cls magi2`，Preview 使用 `--model_cls magi2-preview`。两者都通过 WeightModule 加载权重，详见[多平台 BF16 配置与旧配置迁移](bf16/README_zh.md)。
 
 ## 下载权重
 

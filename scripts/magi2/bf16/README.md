@@ -53,7 +53,7 @@ On H100, grouped experts use PyTorch 2.11 `_grouped_mm` and Triton 3.6 tensor de
 - `moe_backend=grouped` uses the platform's grouped experts. `moe_chunk_size` limits tokens per local head. Smaller chunks reduce peak memory and 0 processes the full sequence. Select `torch` for the per-expert implementation.
 - `attention_backend=fused` uses the fused QKV, RoPE and attention path. `fused_ops` enables mHC and SwiGLU7 kernels. For a portable comparison, use `auto`, `false` and `moe_backend=torch`.
 
-For the release and Preview on a single MLU590 host, see the [MLU guide](../../platforms/mlu/MAGI2.md).
+On MLU590, use the [release launcher](../../platforms/mlu/run_magi2_8card.sh).
 
 ### Server and references
 
