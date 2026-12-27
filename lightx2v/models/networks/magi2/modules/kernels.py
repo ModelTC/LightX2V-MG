@@ -9,44 +9,12 @@ from torch.utils.weak import WeakTensorKeyDictionary
 
 from lightx2v_platform.ops.magi2 import ROUTE_NORM_EPS, SWIGLU7_ALPHA, SWIGLU7_LIMIT, clear_buffers, get_op, staging_buffer
 
+from ..packing import _get_process_group, cached_modality_runs, clear_modality_cache
+from ..packing import register_process_group as register_process_group
 from . import torch_attention
 
-_PG_REGISTRY: dict[int, dist.ProcessGroup] = {}
-_PG_TO_KEY: dict[int, int] = {}
-_MODALITY_RUNS_CACHE = WeakTensorKeyDictionary()
 _W_PHI_PAD_CACHE = WeakTensorKeyDictionary()
 _QKV_G_FUSED_CACHE = WeakTensorKeyDictionary()
-
-
-def register_process_group(group: dist.ProcessGroup | None) -> int:
-    """Register a ProcessGroup and return a stable integer key for custom_op args."""
-    if group is None:
-        return 0
-    obj_id = id(group)
-    if obj_id in _PG_TO_KEY:
-        return _PG_TO_KEY[obj_id]
-    key = len(_PG_REGISTRY) + 1
-    _PG_REGISTRY[key] = group
-    _PG_TO_KEY[obj_id] = key
-    return key
-
-
-def _get_process_group(key: int) -> dist.ProcessGroup | None:
-    if key <= 0:
-        return None
-    return _PG_REGISTRY[key]
-
-
-def cached_modality_runs(modality_ids: torch.Tensor) -> tuple[tuple[int, int, int], ...]:
-    """Return cached `(start, count, modality_id)` contiguous segments for `modality_ids`."""
-    runs = _MODALITY_RUNS_CACHE.get(modality_ids)
-    if runs is not None:
-        return runs
-    changes = (modality_ids[1:] != modality_ids[:-1]).nonzero().flatten() + 1
-    edges = [0, *changes.tolist(), int(modality_ids.numel())]
-    runs = tuple((start, end - start, int(modality_ids[start])) for start, end in zip(edges, edges[1:]) if end > start)
-    _MODALITY_RUNS_CACHE[modality_ids] = runs
-    return runs
 
 
 def clear_magi2_runtime_caches() -> None:
@@ -54,7 +22,7 @@ def clear_magi2_runtime_caches() -> None:
     clear_buffers()
     _QKV_G_FUSED_CACHE.clear()
     _W_PHI_PAD_CACHE.clear()
-    _MODALITY_RUNS_CACHE.clear()
+    clear_modality_cache()
 
 
 def _swiglu7_torch(x):

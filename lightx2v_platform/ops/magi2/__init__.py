@@ -12,12 +12,21 @@ SWIGLU7_LIMIT = 7.0
 ROUTE_NORM_EPS = 1e-12
 
 _BUFFERS = {}
+_backend = None
+_HAS_CUDA = PLATFORM == "cuda" and find_spec("triton") is not None
+_HAS_MLU = PLATFORM == "cambricon_mlu" and find_spec("torch_mlu_ops") is not None and find_spec("triton") is not None
 
 
 def get_op(tensor, name):
-    if tensor.device.type == AI_DEVICE:
-        return getattr(_backend, name, None)
-    return None
+    global _backend
+    if tensor.device.type != AI_DEVICE:
+        return None
+    if _backend is None:
+        if _HAS_CUDA:
+            from . import cuda as _backend
+        elif _HAS_MLU:
+            from . import cambricon_mlu as _backend
+    return getattr(_backend, name, None)
 
 
 def staging_buffer(key, shape, dtype, device):
@@ -33,11 +42,3 @@ def clear_buffers():
     _BUFFERS.clear()
     if _backend is not None:
         _backend.clear_cache()
-
-
-if PLATFORM == "cuda" and find_spec("triton") is not None:
-    from . import cuda as _backend
-elif PLATFORM == "cambricon_mlu" and find_spec("torch_mlu_ops") is not None and find_spec("triton") is not None:
-    from . import cambricon_mlu as _backend
-else:
-    _backend = None

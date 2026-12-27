@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
+from torch.utils.weak import WeakTensorKeyDictionary
 
 from .arch_config import Magi2RefinerArchConfig
 
@@ -33,6 +34,59 @@ BETA_START = 0.00085
 BETA_END = 0.0120
 NUM_TRAIN_TIMESTEPS = 1000
 SEQ_BUCKET = 1024
+
+
+_PG_REGISTRY: dict[int, dist.ProcessGroup] = {}
+_PG_TO_KEY: dict[int, int] = {}
+_MODALITY_RUNS_CACHE = WeakTensorKeyDictionary()
+_LOCAL_ROWS_CACHE = WeakTensorKeyDictionary()
+
+
+def register_process_group(group: dist.ProcessGroup | None) -> int:
+    """Register a ProcessGroup and return a stable integer key for custom_op args."""
+    if group is None:
+        return 0
+    obj_id = id(group)
+    if obj_id in _PG_TO_KEY:
+        return _PG_TO_KEY[obj_id]
+    key = len(_PG_REGISTRY) + 1
+    _PG_REGISTRY[key] = group
+    _PG_TO_KEY[obj_id] = key
+    return key
+
+
+def _get_process_group(key: int) -> dist.ProcessGroup | None:
+    if key <= 0:
+        return None
+    return _PG_REGISTRY[key]
+
+
+def cached_modality_runs(modality_ids: torch.Tensor, *, host_ids: torch.Tensor | None = None) -> tuple[tuple[int, int, int], ...]:
+    """Return cached `(start, count, modality_id)` contiguous segments for `modality_ids`."""
+    runs = _MODALITY_RUNS_CACHE.get(modality_ids)
+    if runs is not None:
+        return runs
+    ids = host_ids if host_ids is not None else modality_ids
+    changes = (ids[1:] != ids[:-1]).nonzero().flatten() + 1
+    edges = [0, *changes.tolist(), ids.numel()]
+    runs = tuple((start, end - start, int(ids[start])) for start, end in zip(edges, edges[1:]) if end > start)
+    _MODALITY_RUNS_CACHE[modality_ids] = runs
+    return runs
+
+
+def split_modality_ids(ids: torch.Tensor, chunk: int) -> tuple[torch.Tensor, ...]:
+    """Project known modality boundaries into each MLP chunk without reading GPU data."""
+    runs = cached_modality_runs(ids)
+    views = ids.split(chunk)
+    for index, view in enumerate(views):
+        lo = index * chunk
+        hi = lo + len(view)
+        _MODALITY_RUNS_CACHE[view] = tuple((max(start, lo) - lo, min(start + n, hi) - max(start, lo), m) for start, n, m in runs if start < hi and start + n > lo)
+    return views
+
+
+def clear_modality_cache() -> None:
+    _MODALITY_RUNS_CACHE.clear()
 
 
 @dataclass(frozen=True)
@@ -61,16 +115,10 @@ class SpShardPlan:
 def build_sp_shard_plan(total_tokens: int, sp_group: dist.ProcessGroup | None) -> SpShardPlan:
     sp_size = 1 if sp_group is None else dist.get_world_size(sp_group)
     sp_rank = 0 if sp_group is None else dist.get_rank(sp_group)
-    if sp_size <= 1:
-        return SpShardPlan(
-            sp_size=1,
-            sp_rank=0,
-            orig_len=total_tokens,
-            local_len=total_tokens,
-            local_real_len=total_tokens,
-            local_pad=0,
-            num_pad=0,
-        )
+    return sp_shard_plan(total_tokens, sp_size, sp_rank)
+
+
+def sp_shard_plan(total_tokens: int, sp_size: int, sp_rank: int) -> SpShardPlan:
     local_len = math.ceil(total_tokens / sp_size)
     padded_total = local_len * sp_size
     num_pad = padded_total - total_tokens
@@ -97,6 +145,17 @@ def local_row_range(total_tokens: int, sp_group: dist.ProcessGroup | None) -> tu
     return plan, (lo, lo + plan.local_real_len)
 
 
+def local_rows(index: torch.Tensor, lo: int, hi: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return `(keep_indices, local_offsets)` for rows in `[lo, hi)`."""
+    cached = _LOCAL_ROWS_CACHE.get(index)
+    if cached is not None and cached[0] == (lo, hi):
+        return cached[1]
+    keep = ((index >= lo) & (index < hi)).nonzero().flatten()
+    rows = (keep, index.index_select(0, keep) - lo)
+    _LOCAL_ROWS_CACHE[index] = ((lo, hi), rows)
+    return rows
+
+
 def pad_local_rows(plan: SpShardPlan, *tensors: torch.Tensor) -> list[torch.Tensor]:
     if plan.local_pad <= 0:
         return list(tensors)
@@ -109,6 +168,34 @@ def gather_packed_rows(local: torch.Tensor, plan: SpShardPlan, sp_group: dist.Pr
     gathered = torch.empty((plan.sp_size * plan.local_len, *local.shape[1:]), dtype=local.dtype, device=local.device)
     dist.all_gather_into_tensor(gathered, local.contiguous(), group=sp_group)
     return gathered[: plan.orig_len]
+
+
+def freq_bands(num_bands: int, temperature: float = 10000.0) -> torch.Tensor:
+    exp = torch.arange(num_bands, dtype=torch.float32) / num_bands
+    return 1.0 / (temperature**exp)
+
+
+def sinusoidal_embedding_1d(dim: int, position: torch.Tensor) -> torch.Tensor:
+    half = dim // 2
+    position = position.float()
+    div = torch.exp(-math.log(10000.0) * torch.arange(half, dtype=torch.float32, device=position.device) / half)
+    angles = position.unsqueeze(-1) * div.unsqueeze(0)
+    return torch.cat((angles.cos(), angles.sin()), dim=-1)
+
+
+def fourier_rope(coords: torch.Tensor, bands: torch.Tensor, *, multimodal: bool = False) -> torch.Tensor:
+    """Project THW coordinates, optionally prefixed by a text-order axis."""
+    first = 1 if multimodal else 0
+    positions, sizes, refs = coords[:, first : first + 9].split(3, dim=1)
+    scales = (refs - 1) / (sizes - 1)
+    scales = torch.where((refs == 1) & (sizes == 1), torch.ones_like(scales), scales)
+    centers = (sizes - 1) / 2
+    centers = torch.cat([torch.zeros_like(centers[:, :1]), centers[:, 1:]], dim=1)
+    pos = (positions - centers) * scales
+    if multimodal:
+        pos = torch.cat((coords[:, :1], pos), dim=1)
+    proj = pos.unsqueeze(-1) * bands
+    return torch.cat((proj.sin(), proj.cos()), dim=1).flatten(1)
 
 
 def grid_coords(
