@@ -74,7 +74,7 @@ def load_dit_weights_from_dir(
     return model.eval()
 
 
-def load_magi2_weights(model, checkpoint_dir, shard, device, *, offload_blocks, pin_memory, weight_group=None):
+def load_magi2_weights(model, checkpoint_dir, shard, device, *, offload_blocks, pin_memory, resident_block_indices=frozenset(), weight_group=None):
     """Read the distributed MAGI-2 weights in their native order and precision."""
     from .layers import GroupedLinear
 
@@ -101,7 +101,7 @@ def load_magi2_weights(model, checkpoint_dir, shard, device, *, offload_blocks, 
                 tensor = _read_rows(handle, source, row_range=rows)
                 if tensor.shape != target.shape or tensor.dtype != target.dtype:
                     raise ValueError(f"{source}: checkpoint {tensor.shape} {tensor.dtype}, expected {target.shape} {target.dtype}")
-                if not offload_blocks or not name.startswith("blocks."):
+                if not offload_blocks or not name.startswith("blocks.") or int(name.split(".", 2)[1]) in resident_block_indices:
                     tensor = tensor.to(device)
                 if pin_memory and tensor.device.type == "cpu":
                     tensor = tensor.pin_memory()

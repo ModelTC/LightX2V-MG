@@ -7,7 +7,6 @@ from itertools import chain
 
 import torch
 import torch.distributed as dist
-from loguru import logger
 from torch import nn
 
 from lightx2v.models.networks.magi2.arch_config import Magi2PreviewArchConfig
@@ -124,71 +123,6 @@ class Magi2PreviewModel(Magi2DiTBase):
         adapter_bytes = _mod_bytes("pre_adapter", self.pre_adapter) + _mod_bytes("post_adapter", self.post_adapter)
         block_bytes = {i: _mod_bytes(f"blocks.{i}", block) for i, block in enumerate(self.blocks)}
         return adapter_bytes, block_bytes
-
-    def _select_block_offload_residency(self, budget_gb: float, adapter_bytes: int, block_bytes: dict[int, int]) -> tuple[frozenset[int], bool]:
-        budget_bytes = int(budget_gb * (1024**3))
-        if adapter_bytes > budget_bytes:
-            return frozenset(), False
-
-        remaining = budget_bytes - adapter_bytes
-        mm_set = set(self.arch_config.mm_layers)
-        mm_list = sorted(i for i in range(len(self.blocks)) if i in mm_set)
-        main_list = sorted(i for i in range(len(self.blocks)) if i not in mm_set)
-
-        resident: set[int] = set()
-
-        if mm_list:
-            all_mm_bytes = sum(block_bytes[i] for i in mm_list)
-            if all_mm_bytes <= remaining:
-                resident.update(mm_list)
-                remaining -= all_mm_bytes
-            else:
-                mm_slot = 2 * block_bytes[mm_list[0]]
-                if mm_slot <= remaining:
-                    remaining -= mm_slot
-                    for i in mm_list:
-                        if block_bytes[i] <= remaining:
-                            resident.add(i)
-                            remaining -= block_bytes[i]
-
-        if main_list:
-            all_main_bytes = sum(block_bytes[i] for i in main_list)
-            if all_main_bytes <= remaining:
-                resident.update(main_list)
-            else:
-                main_unit = block_bytes[main_list[0]]
-                main_slot = 2 * main_unit
-                if main_slot <= remaining:
-                    remaining -= main_slot
-                    n_res = min(len(main_list), remaining // main_unit)
-                    if n_res > 0:
-                        for k in range(n_res):
-                            resident.add(main_list[k * len(main_list) // n_res])
-
-        return frozenset(resident), True
-
-    def _log_block_offload_plan(
-        self,
-        budget_gb: float,
-        adapter_bytes: int,
-        block_bytes: dict[int, int],
-        resident: frozenset[int],
-        *,
-        pin_cpu_weights: bool,
-    ) -> None:
-        mm_set = set(self.arch_config.mm_layers)
-        mm_off = [i for i in range(len(self.blocks)) if i in mm_set and i not in resident]
-        main_off = [i for i in range(len(self.blocks)) if i not in mm_set and i not in resident]
-        slot_bytes = (2 * block_bytes[mm_off[0]] if mm_off else 0) + (2 * block_bytes[main_off[0]] if main_off else 0)
-        res_bytes = adapter_bytes + sum(block_bytes[i] for i in resident)
-        off_bytes = sum(block_bytes[i] for i in range(len(self.blocks)) if i not in resident)
-        cpu_kind = "pinned CPU" if pin_cpu_weights else "CPU"
-        logger.info(
-            f"[magi2] hybrid block offload plan (budget={budget_gb:.1f} GiB): "
-            f"resident={len(resident)}/{len(self.blocks)} blocks ({res_bytes / (1024**3):.2f} GiB + "
-            f"{slot_bytes / (1024**3):.2f} GiB slots), offloaded={len(self.blocks) - len(resident)} blocks "
-            f"({off_bytes / (1024**3):.2f} GiB {cpu_kind})"
-        )
 
     def _select_stage_offload_names(self, config: dict) -> list[str]:
         budget_bytes = int(float(config.get("magi2_resident_budget_gb", 24.0)) * (1024**3))

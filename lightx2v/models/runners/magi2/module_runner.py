@@ -89,6 +89,8 @@ class Magi2Runner(Magi2BaseRunner):
         frames_thwc = audio = None
         with sync_rank_errors("MAGI-2 decoding"):
             if self.is_main_process:
+                if self.config.get("magi2_block_resident_gb", 0):
+                    self.model.release_block_buffers()
                 video = scheduler.video_latents.T.reshape(arch.video_in_channels, *grid).contiguous()
                 frames_thwc = self.conditions.decode_video(video)
                 audio = self.conditions.decode_audio(scheduler.audio_latents)

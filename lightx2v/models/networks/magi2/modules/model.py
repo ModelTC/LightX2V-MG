@@ -87,7 +87,7 @@ class PostAdapter(nn.Module):
 class Magi2Model(Magi2DiTBase):
     def __init__(self, config, device, sp_group):
         super().__init__()
-        arch = Magi2ArchConfig()
+        arch = self.arch_config = Magi2ArchConfig()
         parallel = config.get("parallel") or {}
         shard = Magi2ExpertShard.from_group(ep_group=sp_group, num_heads=arch.moe_num_heads, num_experts=arch.moe_num_experts)
         if arch.num_query_groups % shard.ep_size:
@@ -101,13 +101,23 @@ class Magi2Model(Magi2DiTBase):
         offload = config.get("cpu_offload", False)
         by_block = offload and config.get("offload_granularity", "model") == "block"
         adapter_device = torch.device("cpu") if offload and not by_block else device
+        pin_weights = offload and config.get("magi2_pin_cpu_weights", config.get("pin_cpu_memory", False))
+        resident = frozenset()
+        budget = float(config.get("magi2_block_resident_gb", 0)) if by_block else 0
+        if budget > 0:
+            adapter_bytes = sum(t.nbytes for adapter in (self.pre_adapter, self.post_adapter) for t in adapter.state_dict().values())
+            block_bytes = {i: sum(t.nbytes for t in block.state_dict().values()) for i, block in enumerate(self.blocks)}
+            resident, _ = self._select_block_offload_residency(budget, adapter_bytes, block_bytes)
+            self._log_block_offload_plan(budget, adapter_bytes, block_bytes, resident, pin_cpu_weights=pin_weights)
+
         load_magi2_weights(
             self,
             config["base_ckpt"],
             shard,
             adapter_device,
             offload_blocks=by_block,
-            pin_memory=offload and config.get("pin_cpu_memory", False),
+            pin_memory=pin_weights,
+            resident_block_indices=resident,
             weight_group=sp_group if parallel.get("shard_linear") else None,
         )
         self.eval().requires_grad_(False)
@@ -118,6 +128,7 @@ class Magi2Model(Magi2DiTBase):
             sp_group=sp_group,
             initially_on_cpu=offload,
             adapters_on_device=by_block,
+            resident_block_indices=resident,
         )
         self._log_param_summary(f"base (sp=ep={shard.ep_size})", self)
 

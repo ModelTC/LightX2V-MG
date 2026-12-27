@@ -59,7 +59,7 @@ class _TwoFamilyBlockRunner:
         self,
         *,
         blocks: nn.ModuleList,
-        mm_indices: set[int],
+        mm_indices: frozenset[int],
         device: torch.device,
         resident_indices: frozenset[int] = frozenset(),
     ) -> None:
@@ -80,7 +80,7 @@ class _TwoFamilyBlockRunner:
         for pool in self.pools:
             pool.reset()
 
-    def run(self, state: torch.Tensor, step_fn) -> torch.Tensor:
+    def run(self, state: torch.Tensor, step_fn, *, wait_on_host: bool = False) -> torch.Tensor:
         if not self.pools:
             for block_idx in range(self.num_blocks):
                 state = step_fn(block_idx, self.blocks[block_idx], state)
@@ -105,7 +105,7 @@ class _TwoFamilyBlockRunner:
                     state = step_fn(block_idx, self.blocks[block_idx], state)
                     continue
                 pool, slot_idx = assigned.pop(block_idx)
-                slot = pool.manager.wait_ready(slot_idx, stream=caller)
+                slot = pool.manager.wait_ready(slot_idx, stream=caller, wait_on_host=wait_on_host)
                 state = step_fn(block_idx, slot.module, state)
                 pool.manager.record_free(slot_idx, stream=caller)
 
@@ -182,6 +182,58 @@ class Magi2DiTBase(nn.Module, BaseTransformerInfer):
     blocks: nn.ModuleList
     post_adapter: nn.Module
 
+    def _select_block_offload_residency(self, budget_gb: float, adapter_bytes: int, block_bytes: dict[int, int]) -> tuple[frozenset[int], bool]:
+        remaining = int(budget_gb * 1024**3) - adapter_bytes
+        if remaining < 0:
+            return frozenset(), False
+
+        mm = set(self.arch_config.mm_layers)
+        families = ([i for i in block_bytes if i in mm], [i for i in block_bytes if i not in mm])
+        # Reserve both prefetch pools first. A fully resident family needs no slots.
+        for indices in families:
+            if indices:
+                remaining -= min(2, len(indices)) * block_bytes[indices[0]]
+        if remaining < 0:
+            return frozenset(), True
+
+        resident = set()
+        for indices in families:
+            if not indices:
+                continue
+            size = block_bytes[indices[0]]
+            count = remaining // size
+            if count + 2 >= len(indices):
+                resident.update(indices)
+                remaining -= max(0, len(indices) - 2) * size
+            else:
+                # Spread resident layers over the stack so prefetch can overlap their compute.
+                resident.update(indices[k * len(indices) // count] for k in range(count))
+                remaining -= count * size
+        return frozenset(resident), True
+
+    def _log_block_offload_plan(
+        self,
+        budget_gb: float,
+        adapter_bytes: int,
+        block_bytes: dict[int, int],
+        resident: frozenset[int],
+        *,
+        pin_cpu_weights: bool,
+    ) -> None:
+        mm_set = set(self.arch_config.mm_layers)
+        mm_off = [i for i in range(len(self.blocks)) if i in mm_set and i not in resident]
+        main_off = [i for i in range(len(self.blocks)) if i not in mm_set and i not in resident]
+        slot_bytes = (2 * block_bytes[mm_off[0]] if mm_off else 0) + (2 * block_bytes[main_off[0]] if main_off else 0)
+        res_bytes = adapter_bytes + sum(block_bytes[i] for i in resident)
+        off_bytes = sum(block_bytes[i] for i in range(len(self.blocks)) if i not in resident)
+        cpu_kind = "pinned CPU" if pin_cpu_weights else "CPU"
+        logger.info(
+            f"[magi2] hybrid block offload plan (budget={budget_gb:.1f} GiB): "
+            f"resident={len(resident)}/{len(self.blocks)} blocks ({res_bytes / (1024**3):.2f} GiB + "
+            f"{slot_bytes / (1024**3):.2f} GiB slots), offloaded={len(self.blocks) - len(resident)} blocks "
+            f"({off_bytes / (1024**3):.2f} GiB {cpu_kind})"
+        )
+
     def init_residency(
         self,
         *,
@@ -218,30 +270,33 @@ class Magi2DiTBase(nn.Module, BaseTransformerInfer):
 
         if initially_on_cpu:
             if self.cpu_offload:
-                if self.offload_granularity == "block" and (self._adapters_on_device or self._resident_block_indices):
-                    if not self._adapters_on_device:
+                if self.offload_granularity == "block":
+                    if self._resident_block_indices and not self._adapters_on_device:
                         raise ValueError("Hybrid block residency requires adapters_on_device=True")
-                    if len(self._resident_block_indices) < len(self.blocks):
-                        self._block_runner = _TwoFamilyBlockRunner(
-                            blocks=self.blocks,
-                            mm_indices=set(arch_config.mm_layers),
-                            device=device,
-                            resident_indices=self._resident_block_indices,
-                        )
-                else:
+                    self._ensure_block_runner()
+                if not self._adapters_on_device:
                     self._cpu_weights = ModuleCPUWeights(self)
-                    if self.offload_granularity == "block":
-                        self._block_runner = _TwoFamilyBlockRunner(
-                            blocks=self.blocks,
-                            mm_indices=set(arch_config.mm_layers),
-                            device=device,
-                        )
             else:
                 self._stage_slab = _PinnedStageSlab(
                     self,
                     names=self._stage_offload_names,
                     device=device,
                 )
+
+    def _ensure_block_runner(self) -> None:
+        if self._block_runner is None and len(self._resident_block_indices) < len(self.blocks):
+            self._block_runner = _TwoFamilyBlockRunner(
+                blocks=self.blocks,
+                mm_indices=self._mm_indices,
+                device=self.device,
+                resident_indices=self._resident_block_indices,
+            )
+
+    def release_block_buffers(self) -> None:
+        """Free the prefetch slots for VAE decoding between requests."""
+        if self._block_runner is not None:
+            self._block_runner.reset()
+            self._block_runner = None
 
     def _invalidate_module_caches(self) -> None:
         clear_magi2_runtime_caches()
@@ -323,8 +378,7 @@ class Magi2DiTBase(nn.Module, BaseTransformerInfer):
         return self._compiled_main_fn(block, *args)
 
     def close(self) -> None:
-        if self._block_runner is not None:
-            self._block_runner.reset()
+        self.release_block_buffers()
         self._stage_slab = None
         self._compiled_mm_fn = None
         self._compiled_main_fn = None
@@ -349,7 +403,7 @@ class Magi2DiTBase(nn.Module, BaseTransformerInfer):
             def step(block_idx: int, slot_module: nn.Module, cur: torch.Tensor) -> torch.Tensor:
                 return self.run_block(block_idx, slot_module, cur, *step_args)
 
-            return self._block_runner.run(state, step)
+            return self._block_runner.run(state, step, wait_on_host=self.config.get("magi2_prefetch_wait_on_host", False))
 
         for block_idx, block in enumerate(self.blocks):
             state = self.run_block(block_idx, block, state, *step_args)
@@ -357,6 +411,7 @@ class Magi2DiTBase(nn.Module, BaseTransformerInfer):
 
     def _run_with_residency(self, fn):
         if self.cpu_offload and self.offload_granularity == "block":
+            self._ensure_block_runner()
             if self._adapters_on_device:
                 return fn()
             assert self._cpu_weights is not None

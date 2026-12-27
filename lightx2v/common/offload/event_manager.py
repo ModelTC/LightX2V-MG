@@ -103,14 +103,18 @@ class EventSlotWeightAsyncStreamManager(WeightAsyncStreamManager):
         self._slot_ready_waited[slot_idx] = False
         return self.cuda_buffers[slot_idx]
 
-    def wait_ready(self, slot_idx, stream=None):
+    def wait_ready(self, slot_idx, stream=None, *, wait_on_host=False):
         """Make the compute stream wait until a slot is ready."""
         self._validate_slot(slot_idx)
         if not self._slot_pending[slot_idx]:
             raise RuntimeError(f"Offload slot {slot_idx} has not been prefetched")
 
         stream = self.compute_stream if stream is None else stream
-        stream.wait_event(self._ready_events[slot_idx])
+        ready = self._ready_events[slot_idx]
+        if wait_on_host:
+            # Bound host submission to the current slot while the next copy runs.
+            ready.synchronize()
+        stream.wait_event(ready)
         self._slot_ready_waited[slot_idx] = True
         return self.cuda_buffers[slot_idx]
 
