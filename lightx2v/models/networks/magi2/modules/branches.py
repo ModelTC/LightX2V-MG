@@ -65,15 +65,15 @@ def _rotate(x, rope):
 
 
 class Attention(nn.Module):
-    def __init__(self, arch, num_modality, sp_group):
+    def __init__(self, arch, num_modality, sp_group, backend):
         super().__init__()
         hidden, dim = arch.hidden_size, arch.head_dim
-        heads, kv_heads = arch.num_heads_q, arch.num_heads_kv
+        heads, kv_heads = arch.num_attention_heads, arch.num_query_groups
         self.qkv_sizes = (heads * dim, kv_heads * dim, kv_heads * dim)
         self.dim = dim
         self.heads = heads
         self.kv_heads = kv_heads
-        self.backend = arch.attention_backend
+        self.backend = backend
         self.group_key = register_process_group(sp_group)
         size = dist.get_world_size(sp_group) if sp_group is not None else 1
         rank = dist.get_rank(sp_group) if sp_group is not None else 0
@@ -175,17 +175,17 @@ def _routed_experts_fake(x, router, bias, gate_up, down, top_k, scale, group_key
 
 
 class MultiHeadMoE(nn.Module):
-    def __init__(self, arch, width, sp_group):
+    def __init__(self, arch, width, sp_group, config):
         super().__init__()
         size = dist.get_world_size(sp_group) if sp_group is not None else 1
         self.group_key = register_process_group(sp_group)
-        self.heads = arch.num_heads
-        self.top_k = arch.top_k
-        self.scale = arch.route_scale
-        self.backend = arch.moe_backend
-        self.chunk_size = arch.moe_chunk_size
-        experts = (self.heads // size) * arch.num_experts
-        dim, mid = width // self.heads, arch.expert_intermediate_size
+        self.heads = arch.moe_num_heads
+        self.top_k = arch.moe_top_k
+        self.scale = arch.moe_route_scale
+        self.backend = config.get("moe_backend", "torch")
+        self.chunk_size = config.get("moe_chunk_size", 0)
+        experts = (self.heads // size) * arch.moe_num_experts
+        dim, mid = width // self.heads, arch.moe_expert_intermediate_size
         self.router = nn.Linear(dim, experts, bias=False, dtype=torch.float32)
         self.router.register_buffer("expert_bias", torch.zeros(experts, dtype=torch.float32))
         self.W_gate_up = nn.Parameter(torch.empty(experts, 2 * mid, dim, dtype=torch.bfloat16))
@@ -210,17 +210,17 @@ def _expert_sum_fake(routed, shared, specific):
 
 
 class MoELayer(nn.Module):
-    def __init__(self, arch, sp_group):
+    def __init__(self, arch, sp_group, config):
         super().__init__()
         hidden = arch.hidden_size
-        width = arch.split_merge_intermediate_size or hidden
-        shared = arch.shared_expert_intermediate_size
-        specific = arch.modality_specific_expert_intermediate_size
+        width = arch.split_merge_dim
+        shared = arch.moe_shared_expert_intermediate_size
+        specific = arch.moe_modality_expert_intermediate_size
         self.pre_norm = RMSNorm(hidden, 3)
-        self.fused = arch.fused_ops
+        self.fused = config.get("fused_ops", False)
         self.split_linear = GroupedLinear(hidden, width)
         self.merge_linear = GroupedLinear(width, hidden)
-        self.moe_mlp = MultiHeadMoE(arch, width, sp_group)
+        self.moe_mlp = MultiHeadMoE(arch, width, sp_group, config)
         self.shared_gate_up_proj = GroupedLinear(hidden, 2 * shared)
         self.shared_down_proj = GroupedLinear(shared, hidden)
         self.modality_gate_up_proj = GroupedLinear(hidden, 2 * specific, 3)

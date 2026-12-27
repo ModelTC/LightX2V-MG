@@ -45,11 +45,85 @@ def _normalize_quant_scheme(scheme: str | None) -> str | None:
     return "fp8-triton" if scheme == "fp8-sgl" else scheme
 
 
+def _resolve_base_paths(config: dict, model_path: str, *, use_turbo: bool) -> None:
+    config["base_ckpt"] = _require_path(
+        config.get("base_ckpt") or os.path.join(model_path, "base"),
+        "MAGI-2 base DiT checkpoint",
+    )
+    config["audio_latent_stats_path"] = config.get("audio_latent_stats_path") or os.path.join(config["base_ckpt"], "audio_latent_stats.safetensors")
+    config["text_encoder_ckpt"] = _require_path(
+        config.get("text_encoder_ckpt") or os.path.join(model_path, "text_encoder"),
+        "Qwen3.5-27B text_encoder",
+    )
+    config["video_vae_ckpt"] = _require_path(
+        config.get("video_vae_ckpt") or os.path.join(model_path, "vae", "Wan2.2_VAE.pth"),
+        "Wan2.2_VAE.pth",
+    )
+    config["audio_vae_ckpt"] = config.get("audio_vae_ckpt") or os.path.join(model_path, "ear_vae")
+    if use_turbo:
+        config["turbo_vae_ckpt"] = _require_path(config.get("turbo_vae_ckpt") or os.path.join(model_path, "turbo_vae"), "turbo_vae checkpoint")
+
+
+def _load_base_config(deployment: dict) -> dict:
+    root = deployment["model_path"]
+    config = merge_config(
+        {
+            "model_cls": "magi2",
+            "base_ckpt": os.path.join(root, "base"),
+            "video_decoder": "turbo",
+            "video_codec_options": {"crf": "17", "preset": "medium", "bf": "0"},
+            "text_encoder_cpu_offload": True,
+            "vae_cpu_offload": True,
+            "cpu_offload": True,
+            "offload_granularity": "block",
+            "pin_cpu_memory": True,
+            "enable_cfg": False,
+            "use_compile": True,
+            "warmup": True,
+            "request_defaults": {"seed": 42, "size": [720, 1280]},
+        },
+        deployment,
+    )
+    if config["video_decoder"] not in ("turbo", "wan"):
+        raise ValueError("MAGI-2 video_decoder must be turbo or wan")
+    _resolve_base_paths(config, root, use_turbo=config["video_decoder"] == "turbo")
+    for key in ("audio_vae_ckpt", "audio_latent_stats_path"):
+        _require_path(config[key], key)
+
+    parallel = config.get("parallel") or {}
+    sp = parallel.get("seq_p_size", 1)
+    if sp not in (1, 2, 4, 8) or parallel.get("seq_p_attn_type", "ulysses") != "ulysses" or config.get("ep_size", parallel.get("ep_size", sp)) != sp:
+        raise ValueError("MAGI-2 uses the same Ulysses SP and EP group of 1, 2, 4 or 8 devices")
+    if config.get("moe_backend", "torch") not in ("torch", "grouped"):
+        raise ValueError("moe_backend must be torch or grouped")
+    chunk = config.get("moe_chunk_size", 0)
+    if type(chunk) is not int or chunk < 0:
+        raise ValueError("moe_chunk_size must be a non-negative integer")
+    if parallel.get("shard_linear") and (sp == 1 or config["cpu_offload"]):
+        raise ValueError("shard_linear requires resident weights and seq_p_size > 1")
+    devices = config.get("text_encoder_devices", 1)
+    if type(devices) is not int or devices < 1:
+        raise ValueError("text_encoder_devices must be a positive integer")
+    if config.get("attention_backend", "auto") not in ("auto", "fused"):
+        raise ValueError("attention_backend must be auto or fused")
+    if devices > 1 and config["text_encoder_cpu_offload"]:
+        raise ValueError("A distributed text encoder requires text_encoder_cpu_offload=false")
+    if config["enable_cfg"] or parallel.get("cfg_p_size", 1) != 1 or parallel.get("tensor_p_size", 1) != 1:
+        raise ValueError("MAGI-2 base does not use CFG or tensor parallelism")
+    return config
+
+
 def load_config(deployment_config: dict) -> dict:
     if "model_variant" in deployment_config:
-        from .module_config import load_config as load_module_config
+        if deployment_config["model_variant"] == "preview":
+            from .preview_config import load_config as load_preview_config
 
-        return load_module_config(deployment_config)
+            return load_preview_config(deployment_config)
+        if deployment_config["model_variant"] != "base":
+            raise ValueError("MAGI-2 model_variant must be base or preview")
+        if (deployment_config.get("parallel") or {}).get("pp_size", 1) != 1:
+            raise ValueError("MAGI-2 does not support pipeline parallelism")
+        return _load_base_config(deployment_config)
 
     import torch.distributed as dist
 
@@ -123,27 +197,10 @@ def load_config(deployment_config: dict) -> dict:
         config.setdefault("share_moe_input_quant", True)
 
     # Resolve component checkpoints (official directory layout with explicit per-component overrides).
-    config["base_ckpt"] = _require_path(
-        config.get("base_ckpt") or os.path.join(model_path, "base"),
-        "MAGI-2 base DiT checkpoint",
-    )
-    config["audio_latent_stats_path"] = config.get("audio_latent_stats_path") or os.path.join(config["base_ckpt"], "audio_latent_stats.safetensors")
-    config["text_encoder_ckpt"] = _require_path(
-        config.get("text_encoder_ckpt") or os.path.join(model_path, "text_encoder"),
-        "Qwen3.5-27B text_encoder",
-    )
-    config["video_vae_ckpt"] = _require_path(
-        config.get("video_vae_ckpt") or os.path.join(model_path, "vae", "Wan2.2_VAE.pth"),
-        "Wan2.2_VAE.pth",
-    )
-    config["audio_vae_ckpt"] = config.get("audio_vae_ckpt") or os.path.join(model_path, "ear_vae")
     req_defaults = config["request_defaults"]
     if config.get("use_turbo_vae", True) or req_defaults.get("video_decoder", "turbo") == "turbo":
         config["use_turbo_vae"] = True
-        config["turbo_vae_ckpt"] = _require_path(
-            config.get("turbo_vae_ckpt") or os.path.join(model_path, "turbo_vae"),
-            "turbo_vae checkpoint",
-        )
+    _resolve_base_paths(config, model_path, use_turbo=config["use_turbo_vae"])
 
     # A quantized directory must not silently load as BF16 without its scales.
     for component, path_key in (("dit", "base_ckpt"), ("text_encoder", "text_encoder_ckpt")):

@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import base64
 import functools
+import io
 import json
 import math
 import os
@@ -168,6 +170,15 @@ def load_image(path_or_image) -> Image.Image:
     with Image.open(path_or_image) as source:
         source.load()
         return ImageOps.exif_transpose(source).convert("RGB")
+
+
+def load_first_frame_image(image_input: str | Image.Image | None) -> Image.Image | None:
+    if not image_input:
+        return None
+    if isinstance(image_input, str) and not os.path.isfile(image_input):
+        raw = image_input.split(",", 1)[1] if image_input.startswith("data:") and "," in image_input else image_input
+        image_input = io.BytesIO(base64.b64decode(raw))
+    return load_image(image_input)
 
 
 def _select_bucket(width: int, height: int) -> tuple[int, int]:

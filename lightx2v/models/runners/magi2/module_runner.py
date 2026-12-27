@@ -4,15 +4,13 @@
 from __future__ import annotations
 
 import time
-from contextlib import suppress
 
 import torch
 import torch.distributed as dist
 from PIL import Image
 from loguru import logger
 
-from lightx2v.models.audio_encoders.hf.magi2 import load_magi2_audio_vae
-from lightx2v.models.input_encoders.hf.magi2 import Magi2Qwen35Encoder, ensure_figure_phrase
+from lightx2v.models.input_encoders.hf.magi2 import ensure_figure_phrase
 from lightx2v.models.networks.magi2.modules.kernels import clear_magi2_runtime_caches
 from lightx2v.models.networks.magi2.modules.preview_model import Magi2PreviewModel
 from lightx2v.models.networks.magi2.modules.refiner_model import Magi2RefinerModel
@@ -22,82 +20,20 @@ from lightx2v.models.networks.magi2.packing import (
     MAGI2_CLIP_SECONDS,
     MAGI2_PREVIEW_FPS,
     MAGI2_REFINER_FPS,
-    build_coords,
-    build_layout,
     build_timesteps,
 )
-from lightx2v.models.runners.base_runner import BaseRunner
-from lightx2v.models.runners.magi2.base_magi2_runner import save_av_mp4
-from lightx2v.models.schedulers.magi2 import Magi2Scheduler, apply_guidance
-from lightx2v.models.video_encoders.hf.magi2 import Magi2WanImageVAE, load_magi2_turbo_vae
+from lightx2v.models.runners.magi2.base_magi2_runner import Magi2BaseRunner, torch_device_module
+from lightx2v.models.runners.magi2.preview_runner import _MAGI2_BASE_FRAMES, Magi2PreviewBaseRunner, _latent_grid
+from lightx2v.models.schedulers.magi2 import apply_guidance
 from lightx2v.utils.parallel import sync_rank_errors
-from lightx2v.utils.utils import get_rank_and_world_size
-from lightx2v_platform.base.global_var import AI_DEVICE
-
-torch_device_module = getattr(torch, AI_DEVICE)
-_MAGI2_BASE_FRAMES = round(MAGI2_CLIP_SECONDS * MAGI2_REFINER_FPS)
 
 
-def _latent_grid(*, height: int, width: int, frames: int, vae_stride: tuple[int, int, int]) -> tuple[int, int, int]:
-    stride_t, stride_h, stride_w = vae_stride
-    return ((frames - 1) // stride_t + 1, height // stride_h, width // stride_w)
+class Magi2Runner(Magi2BaseRunner):
+    _clear_runtime_caches = staticmethod(clear_magi2_runtime_caches)
 
-
-def _load_pil_images(image_path) -> list[Image.Image]:
-    images = image_path if isinstance(image_path, (list, tuple)) else [image_path]
-    return [item.convert("RGB") if isinstance(item, Image.Image) else Image.open(item).convert("RGB") for item in images]
-
-
-class _Magi2Runner(BaseRunner):
-    def __init__(self, config):
-        super().__init__(config)
-        self.device = torch.device(AI_DEVICE, int(torch_device_module.current_device()))
-        self.global_rank, self.world_size = get_rank_and_world_size()
-        self.is_main_process = self.global_rank == 0
-
-    def _save_video(self, path, frames, audio, fps):
-        t_mux = time.perf_counter()
-        save_av_mp4(
-            frames_thwc=frames,
-            fps=fps,
-            audio_waveform=audio,
-            audio_sample_rate=self.sample_rate,
-            output_path=path,
-            video_codec_options=self.config.get("video_codec_options"),
-        )
-        self.record_output("video", path)
-        logger.info(f"[magi2] saved video to {path} (fps={fps}, av_mux={time.perf_counter() - t_mux:.2f}s)")
-
-    def run_pipeline(self, input_info):
-        self.input_info = input_info
-        try:
-            frames_thwc, audio_waveform, fps = self._run_generation(input_info)
-            if self.world_size > 1:
-                dist.barrier()
-
-            if input_info.return_result_tensor:
-                if self.is_main_process:
-                    return {
-                        "video": frames_thwc,
-                        "audio": audio_waveform,
-                        "fps": fps,
-                        "sampling_rate": self.sample_rate,
-                    }
-                return {"video": None, "audio": None}
-
-            out_path = input_info.save_result_path
-            if self.is_main_process and out_path and frames_thwc is not None:
-                self._save_video(out_path, frames_thwc, audio_waveform, fps)
-            return {"video": None, "audio": None}
-        finally:
-            self.end_run()
-
-
-class Magi2Runner(_Magi2Runner):
     def init_modules(self):
         from lightx2v.models.networks.magi2.modules.model import Magi2Model
 
-        torch.set_float32_matmul_precision("highest")
         sp = (self.config.get("parallel") or {}).get("seq_p_size", 1)
         if sp != self.world_size:
             raise ValueError(f"MAGI-2 requires seq_p_size={self.world_size} for this launch, got {sp}")
@@ -113,10 +49,11 @@ class Magi2Runner(_Magi2Runner):
     @torch.no_grad()
     def _run_generation(self, info):
         from lightx2v.models.networks.magi2.magi2_packing import latent_lengths
-        from lightx2v.models.networks.magi2.modules.sequence import VIDEO_FPS, Magi2Sequence
-        from lightx2v.models.schedulers.magi2.euler import Magi2EulerScheduler
+        from lightx2v.models.networks.magi2.modules.sequence import Magi2Sequence
+        from lightx2v.models.networks.magi2.output_spec import MAGI2_FPS, MAGI2_SIZES
+        from lightx2v.models.schedulers.magi2 import Magi2EulerScheduler
 
-        if tuple(info.size) not in ((720, 1280), (1280, 720), (832, 1120), (1120, 832), (960, 960), (640, 1472)):
+        if tuple(reversed(info.size)) not in MAGI2_SIZES["720p"].values():
             raise ValueError("MAGI-2 size must be one of the six supported 720p shapes in [height, width] order")
         if not info.prompt:
             raise ValueError("MAGI-2 requires a prompt")
@@ -125,32 +62,41 @@ class Magi2Runner(_Magi2Runner):
         image = info.image_path if info.task == "i2av" else None
         if info.task == "i2av" and not image:
             raise ValueError("MAGI-2 i2av requires image_path")
-        data = [None]
-        with sync_rank_errors("MAGI-2 conditioning"):
-            if self.is_main_process:
-                data[0] = self.conditions.encode(info.prompt, image, info.reference_groups, height, width)
-        if self.world_size > 1:
-            dist.broadcast_object_list(data, src=0)
-        cond = data[0]
+        cond = self.broadcast_rank0_object(lambda: self.conditions.encode(info.prompt, image, info.reference_groups, height, width), label="MAGI-2 conditioning")
+        arch = self.model.arch_config
+        grid = (frames, height // arch.vae_stride[1], width // arch.vae_stride[2])
         with sync_rank_errors("MAGI-2 sampling inputs"):
-            seq = Magi2Sequence((frames, height // 16, width // 16), audio_len, cond, self.model)
-            scheduler = Magi2EulerScheduler(seq, info.seed, info.infer_steps, cond["first_frame"])
+            scheduler = Magi2EulerScheduler(self.config)
+            scheduler.init_request(
+                num_steps=info.infer_steps,
+                video_thw=grid,
+                video_channels=arch.video_in_channels,
+                audio_tokens=audio_len,
+                audio_dim=arch.audio_in_channels,
+                device=self.device,
+                seed=info.seed,
+                first_frame_latent=cond["first_frame"],
+            )
+            seq = Magi2Sequence(grid, audio_len, cond, self.model, scheduler)
         for i in range(info.infer_steps):
-            scheduler.step(self.model, seq, i)
+            seq.prepare_step(scheduler, i)
+            out = self.model(seq)
+            scheduler.step(i, out[: seq.V, : arch.video_in_channels], out[seq.V : seq.V + seq.A])
             if self.is_main_process:
                 logger.info(f"[magi2] step {i + 1}/{info.infer_steps}")
-        del seq
+        del seq, out
         clear_magi2_runtime_caches()
         frames_thwc = audio = None
         with sync_rank_errors("MAGI-2 decoding"):
             if self.is_main_process:
-                frames_thwc = self.conditions.decode_video(scheduler.video)
-                audio = self.conditions.decode_audio(scheduler.audio)
+                video = scheduler.video_latents.T.reshape(arch.video_in_channels, *grid).contiguous()
+                frames_thwc = self.conditions.decode_video(video)
+                audio = self.conditions.decode_audio(scheduler.audio_latents)
                 if not info.return_result_tensor:
                     # Match FFmpeg -shortest by keeping complete AAC packets within the video duration.
-                    packets = int(len(frames_thwc) * self.sample_rate / VIDEO_FPS / 1024)
+                    packets = int(len(frames_thwc) * self.sample_rate / MAGI2_FPS / 1024)
                     audio = audio[:, : packets * 1024]
-        return frames_thwc, audio, VIDEO_FPS
+        return frames_thwc, audio, MAGI2_FPS
 
     def warmup(self):
         if not self.config["warmup"]:
@@ -165,18 +111,13 @@ class Magi2Runner(_Magi2Runner):
             torch_device_module.empty_cache()
         logger.info("[Warmup] MAGI-2 warmup completed")
 
-    def end_run(self):
-        self.input_info = None
-        clear_magi2_runtime_caches()
-        super().end_run()
-
     def close(self):
         if hasattr(self, "model"):
             self.model.close()
         super().close()
 
 
-class Magi2PreviewRunner(_Magi2Runner):
+class Magi2PreviewRunner(Magi2PreviewBaseRunner):
     """Runner for sand-ai/MAGI-2-preview (T2AV and TI2V)."""
 
     _WARMUP_PROMPTS = (
@@ -184,48 +125,7 @@ class Magi2PreviewRunner(_Magi2Runner):
         "A red classic car drives smoothly down a misty mountain road surrounded by pine trees.",
     )
 
-    def __init__(self, config: dict) -> None:
-        super().__init__(config)
-        torch.set_float32_matmul_precision("high")
-        self.sp_group: dist.ProcessGroup | None = None
-        self.ep_group: dist.ProcessGroup | None = None
-        self.cfg_group: dist.ProcessGroup | None = None
-        self.cfg_rank = 0
-        self.stage_offload = config["stage_offload"] and not config.get("cpu_offload", False)
-
-        self.preview_model: Magi2PreviewModel | None = None
-        self.refiner_model: Magi2RefinerModel | None = None
-        self.text_encoder: Magi2Qwen35Encoder | None = None
-        self.image_vae: Magi2WanImageVAE | None = None
-        self.turbo_vae = None
-        self.audio_vae = None
-        self.scheduler: Magi2Scheduler | None = None
-
-    def _init_parallel_groups(self) -> None:
-        mesh = self.config.get("device_mesh")
-        if self.config.get("seq_parallel", False):
-            self.sp_group = mesh.get_group("seq_p")
-        if self.config.get("cfg_parallel", False):
-            self.cfg_group = mesh.get_group("cfg_p")
-            self.cfg_rank = dist.get_rank(self.cfg_group)
-
-        sp_size = 1 if self.sp_group is None else dist.get_world_size(self.sp_group)
-        ep_size = self.config["ep_size"]
-        if ep_size == 1:
-            self.ep_group = None
-        elif ep_size == sp_size:
-            self.ep_group = self.sp_group
-        else:
-            for start in range(0, self.world_size, ep_size):
-                ep_ranks = list(range(start, start + ep_size))
-                pg_ep = dist.new_group(ep_ranks)
-                if self.global_rank in ep_ranks:
-                    self.ep_group = pg_ep
-
-        logger.info(f"[magi2 rank={self.global_rank}] topology: world={self.world_size}, cfg={self.world_size // sp_size}, sp={sp_size}, ep={ep_size}")
-
-    def init_scheduler(self) -> None:
-        self.scheduler = Magi2Scheduler(self.config)
+    _clear_runtime_caches = staticmethod(clear_magi2_runtime_caches)
 
     def load_model(self) -> None:
         self.preview_model = Magi2PreviewModel(
@@ -245,98 +145,9 @@ class Magi2PreviewRunner(_Magi2Runner):
                 sp_group=self.sp_group,
             )
 
-        self.text_encoder = Magi2Qwen35Encoder(
-            checkpoint_dir=self.config["text_encoder_ckpt"],
-            device=self.device,
-            param_dtype=torch.bfloat16,
-            skip_layer=self.config["text_encoder_skip_layer"],
-            max_length=self.config["text_encoder_max_length"],
-            cpu_offload=self.config["text_encoder_cpu_offload"],
-        )
-
+        self._load_codecs()
         if self.is_main_process:
-            self.image_vae = Magi2WanImageVAE(
-                vae_pth=self.config["video_vae_ckpt"],
-                dtype=torch.float32,
-                device=self.device,
-                cpu_offload=self.config["vae_cpu_offload"] or self.config["use_turbo_vae"],
-            )
-            self.audio_vae = load_magi2_audio_vae(
-                component_path=self.config["audio_vae_ckpt"],
-                device=self.device,
-                dtype=torch.float32,
-                cpu_offload=self.config["vae_cpu_offload"],
-            )
-
             self.sample_rate = self.audio_vae.sample_rate
-
-        if self.config["use_turbo_vae"] and (self.is_main_process or self.config["vae_decode_parallel"]):
-            self.turbo_vae = load_magi2_turbo_vae(
-                component_path=self.config["turbo_vae_ckpt"],
-                device=self.device,
-                param_dtype=torch.bfloat16,
-                cpu_offload=self.config["vae_cpu_offload"],
-                use_compile=self.config["use_compile"],
-            )
-
-    def init_modules(self) -> None:
-        self._init_parallel_groups()
-        self.init_scheduler()
-        self.load_model()
-
-    def _encode_ref_images(
-        self,
-        image_path,
-        *,
-        preview_height: int,
-        preview_width: int,
-    ) -> tuple[torch.Tensor | None, list[tuple[int, int]], list[int]]:
-        if not image_path:
-            return None, [], []
-        with sync_rank_errors("MAGI-2 reference image encoding"):
-            if self.is_main_process:
-                patches, latent_hw, counts = self.image_vae.encode_images(
-                    _load_pil_images(image_path),
-                    preview_height=preview_height,
-                    preview_width=preview_width,
-                )
-
-        if self.world_size > 1:
-            meta = [tuple(patches.shape), latent_hw, counts] if self.is_main_process else [None, None, None]
-            dist.broadcast_object_list(meta, src=0)
-            shape, latent_hw, counts = meta
-            if not self.is_main_process:
-                patches = torch.empty(shape, dtype=torch.float32, device=self.device)
-            else:
-                patches = patches.to(self.device).contiguous()
-            dist.broadcast(patches, src=0)
-        return patches, latent_hw, counts
-
-    def _build_packed_inputs(
-        self,
-        *,
-        video_thw: tuple[int, int, int],
-        audio_tokens: int,
-        text_tokens: int,
-        ref_latent_hw: list[tuple[int, int]] = (),
-        ref_patch_counts: list[int] = (),
-    ):
-        layout = build_layout(
-            video_latent_thw=video_thw,
-            audio_tokens=audio_tokens,
-            text_tokens=text_tokens,
-            device=self.device,
-            ref_patch_counts=ref_patch_counts,
-        )
-        coords = build_coords(
-            video_latent_shape=video_thw,
-            audio_tokens=audio_tokens,
-            text_tokens=text_tokens,
-            device=self.device,
-            ref_latent_hw=ref_latent_hw,
-            ref_patch_counts=ref_patch_counts,
-        )
-        return layout, coords
 
     def _gather_cfg(self, pred: torch.Tensor):
         pair = pred.new_empty((2, *pred.shape))
@@ -511,7 +322,7 @@ class Magi2PreviewRunner(_Magi2Runner):
             t_lat, h_lat, w_lat = self.scheduler.active_grid
             video_grid = self.scheduler.video_latents.reshape(t_lat, h_lat, w_lat, -1).permute(3, 0, 1, 2).unsqueeze(0).contiguous()
             if self.turbo_vae is not None:
-                frames_thwc = self.turbo_vae.decode_to_uint8(video_grid, parallel=self.config["vae_decode_parallel"])
+                frames_thwc = self.turbo_vae.decode_to_uint8(video_grid, parallel=self.config["vae_decode_parallel"], owned_output=getattr(input_info, "return_result_tensor", False))
             else:
                 if self.stage_offload:
                     self.preview_model.offload_to_cpu()
@@ -535,7 +346,6 @@ class Magi2PreviewRunner(_Magi2Runner):
         return frames_thwc, audio_waveform, fps
 
     def clear_warmup_state(self) -> None:
-        clear_magi2_runtime_caches()
         self.end_run()
         torch_device_module.empty_cache()
 
@@ -562,17 +372,3 @@ class Magi2PreviewRunner(_Magi2Runner):
 
         logger.info("[Warmup] MAGI-2 warmup completed")
         self._maybe_freeze_gc()
-
-    def end_run(self) -> None:
-        if self.scheduler is not None:
-            self.scheduler.clear()
-        self.input_info = None
-        super().end_run()
-
-    def close(self) -> None:
-        clear_magi2_runtime_caches()
-        for mod in (self.preview_model, self.refiner_model):
-            if mod is not None:
-                with suppress(Exception):
-                    mod.close()
-        super().close()

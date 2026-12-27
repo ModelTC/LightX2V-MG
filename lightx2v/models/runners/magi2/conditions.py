@@ -3,26 +3,40 @@
 
 from contextlib import contextmanager
 
+import numpy as np
 import torch
+import transformers
+from PIL import Image
 
+from lightx2v.common.offload.module_adapter import temporary_device_weights
 from lightx2v.models.audio_encoders.hf.magi2 import load_magi2_ear_vae
-from lightx2v.models.input_encoders.hf.magi2.joint_encoder import JointEncoder
-from lightx2v.models.input_encoders.hf.magi2.references import first_frame, load_audio, parse_groups, reference_image, reference_video
-from lightx2v.models.video_encoders.hf.magi2.base_vae import BaseTurboVAE, BaseWanVAE, video_pixels
+from lightx2v.models.input_encoders.hf.magi2.joint_qwen35_encoder import TRANSFORMERS_VERSION, Magi2JointQwen35Encoder
+from lightx2v.models.networks.magi2.references import load_first_frame_image, load_reference_audio, parse_groups, prepare_reference_image, prepare_reference_video, split_groups
+from lightx2v.models.video_encoders.hf.magi2 import load_magi2_turbo_vae
+from lightx2v.models.video_encoders.hf.magi2.base_vae import decode_turbo, load_base_wan_vae, video_pixels
+from lightx2v.models.video_encoders.hf.magi2.turbo_vae import resizecrop
 
 
 class Magi2Conditions:
-    sample_rate = 44100
-
     def __init__(self, config: dict, device: torch.device):
+        if transformers.__version__ != TRANSFORMERS_VERSION:
+            raise RuntimeError(f"MAGI-2 requires transformers=={TRANSFORMERS_VERSION} for Qwen chat and video preprocessing")
         self.device = device
         self.offload = config["vae_cpu_offload"]
-        vae_device = "cpu" if self.offload else device
-        self.text = JointEncoder(config["text_encoder_ckpt"], device, config["text_encoder_cpu_offload"], config.get("text_encoder_devices", 1))
-        self.wan = BaseWanVAE(vae_path=config["video_vae_ckpt"], device=device, cpu_offload=self.offload)
+        self.text = Magi2JointQwen35Encoder(
+            checkpoint_dir=config["text_encoder_ckpt"],
+            device=device,
+            cpu_offload=config["text_encoder_cpu_offload"],
+            pin_cpu_weights=config["pin_cpu_memory"],
+            devices=config.get("text_encoder_devices", 1),
+        )
+        self.wan = load_base_wan_vae(config["video_vae_ckpt"], device, self.offload)
+        self.turbo = None
         if config["video_decoder"] == "turbo":
             # Only the Wan encoder is used for image and reference conditioning.
-            self.wan.decoder.to_empty(device="meta")
+            self.wan.model.conv2.to_empty(device="meta")
+            self.wan.model.decoder.to_empty(device="meta")
+            self.turbo = load_magi2_turbo_vae(component_path=config["turbo_vae_ckpt"], device=device, cpu_offload=self.offload)
         if config["use_compile"]:
             self.wan.compile_encoder()
             if config["video_decoder"] == "wan":
@@ -33,56 +47,49 @@ class Magi2Conditions:
             device=device,
             cpu_offload=self.offload,
         )
-        self.turbo = BaseTurboVAE(config["turbo_vae_ckpt"], device).to(vae_device) if config["video_decoder"] == "turbo" else None
+        self.sample_rate = self.audio.sample_rate
 
     @contextmanager
-    def _active(self, model):
-        try:
-            if self.offload:
-                model.to(self.device)
-            yield model
-        finally:
-            if model is self.wan.encoder or model is self.wan.decoder:
+    def _active_wan(self, *modules):
+        with temporary_device_weights(*modules, device=self.device, enabled=self.offload):
+            try:
+                yield
+            finally:
                 self.wan.reset_decode_state()
-            if self.offload:
-                model.cpu()
 
-    def _encode_video(self, pixels):
+    def _encode_video(self, frames, *, first_frame=False):
+        # Normalize on CPU. Device division can change the FP32 reference latents.
+        pixels = torch.from_numpy(frames).permute(3, 0, 1, 2)[None].float().div_(127.5).sub_(1)
+        if first_frame:
+            pixels = pixels.bfloat16().float()
         return self.wan.encode(pixels.to(self.device)).cpu()
 
     @torch.inference_mode()
     def encode(self, prompt, image_path, reference_groups, height, width):
         groups = parse_groups(reference_groups)
-        text = self.text.encode(prompt, groups)
-        image_paths, video_paths, audio_paths, parents = [], [], [], []
-        for group in groups:
-            if "image_path" in group:
-                image_paths.append(group["image_path"])
-            if "video_path" in group:
-                video_paths.append(group["video_path"])
-            if "audio_path" in group:
-                parents.append(len(video_paths) - 1 if "video_path" in group else -1)
-                audio_paths.append((group["audio_path"], group.get("video_path") == group["audio_path"]))
-
+        text = self.text.encode_local(prompt, groups)
+        image_paths, video_paths, audio_paths, parents = split_groups(groups)
         image, images, videos, audios = None, [], [], []
         if image_path or image_paths or video_paths:
-            with self._active(self.wan.encoder):
+            with self._active_wan(self.wan.model.encoder, self.wan.model.conv1):
                 if image_path:
-                    image = self._encode_video(first_frame(image_path, height, width))
-                images = [self._encode_video(reference_image(path)) for path in image_paths]
-                videos = [self._encode_video(reference_video(path)) for path in video_paths]
+                    frame = resizecrop(load_first_frame_image(image_path), height, width).resize((width, height), Image.Resampling.LANCZOS)
+                    image = self._encode_video(np.array(frame)[None], first_frame=True)
+                images = [self._encode_video(prepare_reference_image(path)) for path in image_paths]
+                videos = [self._encode_video(prepare_reference_video(path)) for path in video_paths]
         if audio_paths:
-            audios = self.audio.encode_many(load_audio(path, own_track) for path, own_track in audio_paths)
+            own_track = [parent >= 0 and path == video_paths[parent] for path, parent in zip(audio_paths, parents)]
+            audios = self.audio.encode_many(torch.from_numpy(load_reference_audio(path, own_track=own)) for path, own in zip(audio_paths, own_track))
         return dict(text=text, first_frame=image, audio_parents=parents, ref_images=images, ref_videos=videos, ref_audios=audios)
 
     @torch.inference_mode()
     def decode_video(self, video):
         if self.turbo is None:
-            with self._active(self.wan.decoder):
+            with self._active_wan(self.wan.model.conv2, self.wan.model.decoder):
                 frames = video_pixels(self.wan.decode(video.to(self.device, torch.float32)))
         else:
-            with self._active(self.turbo) as vae:
-                frames = vae.decode(video.to(self.device))
+            with temporary_device_weights(self.turbo, device=self.device, enabled=self.offload):
+                frames = decode_turbo(self.turbo, video.to(self.device))
         return torch.cat((frames, frames[-1:]))
 
     @torch.inference_mode()

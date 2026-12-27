@@ -3,9 +3,6 @@
 
 from __future__ import annotations
 
-import base64
-import io
-import os
 from contextlib import suppress
 
 import torch
@@ -29,7 +26,7 @@ from lightx2v.models.networks.magi2.magi2_packing import (
 )
 from lightx2v.models.networks.magi2.model import Magi2Model
 from lightx2v.models.networks.magi2.references import (
-    load_image,
+    load_first_frame_image,
     load_reference_audio,
     parse_groups,
     prepare_reference_image,
@@ -43,15 +40,6 @@ from lightx2v.server.metrics import monitor_cli
 from lightx2v.utils.envs import DTYPE_MAP, GET_RECORDER_MODE
 from lightx2v.utils.profiler import ProfilingContext4DebugL1, ProfilingContext4DebugL2
 from lightx2v.utils.request_defaults import get_input_value
-
-
-def _load_first_frame_image(image_input: str | Image.Image | None) -> Image.Image | None:
-    if not image_input:
-        return None
-    if isinstance(image_input, str) and not os.path.isfile(image_input):
-        raw = image_input.split(",", 1)[1] if image_input.startswith("data:") and "," in image_input else image_input
-        image_input = Image.open(io.BytesIO(base64.b64decode(raw)))
-    return load_image(image_input)
 
 
 def _resolve_prompt(input_info) -> str:
@@ -160,7 +148,7 @@ class Magi2Runner(Magi2BaseRunner):
             own_track = [p >= 0 and path == videos[p] for path, p in zip(audios, parents)]
 
             first_frame = None
-            pil_image = _load_first_frame_image(image_input)
+            pil_image = load_first_frame_image(image_input)
             if pil_image is not None:
                 assert self.video_vae is not None
                 first_frame = self.video_vae.encode_first_frame(pil_image, width=width, height=height)

@@ -12,7 +12,6 @@ from loguru import logger
 
 from lightx2v.models.audio_encoders.hf.magi2 import load_magi2_audio_vae
 from lightx2v.models.input_encoders.hf.magi2 import Magi2Qwen35Encoder, ensure_figure_phrase
-from lightx2v.models.networks.magi2.kernels import clear_magi2_runtime_caches
 from lightx2v.models.networks.magi2.packing import (
     AUDIO_LATENT_DIM,
     AUDIO_LATENT_FPS,
@@ -23,14 +22,13 @@ from lightx2v.models.networks.magi2.packing import (
     build_layout,
     build_timesteps,
 )
-from lightx2v.models.networks.magi2.preview_model import Magi2PreviewModel
-from lightx2v.models.networks.magi2.refiner_model import Magi2RefinerModel
 from lightx2v.models.runners.magi2.base_magi2_runner import Magi2BaseRunner, torch_device_module
 from lightx2v.models.runners.magi2.preview_config import MAGI2_NEGATIVE_PROMPT
 from lightx2v.models.schedulers.magi2 import Magi2Scheduler, apply_guidance
 from lightx2v.models.video_encoders.hf.magi2 import Magi2WanImageVAE, load_magi2_turbo_vae
 from lightx2v.server.metrics import monitor_cli
 from lightx2v.utils.envs import GET_RECORDER_MODE
+from lightx2v.utils.parallel import sync_rank_errors
 from lightx2v.utils.profiler import ProfilingContext4DebugL1, ProfilingContext4DebugL2
 from lightx2v.utils.request_defaults import get_input_value
 
@@ -49,48 +47,23 @@ def _load_pil_images(image_path) -> list[Image.Image]:
     return [item.convert("RGB") if isinstance(item, Image.Image) else Image.open(item).convert("RGB") for item in items]
 
 
-class Magi2PreviewRunner(Magi2BaseRunner):
-    """Runner for legacy sand-ai/MAGI-2-preview (two-stage Preview + Refiner T2AV / TI2V)."""
-
-    _WARMUP_SHAPES = (([512, 896], [1088, 1920]),)
-    _WARMUP_STEP_COUNT = 1
-    _WARMUP_PROMPTS = (
-        "A sunlit beach at sunset.",
-        "A red classic car drives smoothly down a winding misty mountain highway surrounded by tall emerald pine trees under soft morning sunlight.",
-    )
+class Magi2PreviewBaseRunner(Magi2BaseRunner):
+    """Shared media encoders, packed inputs and scheduler for the two Preview backends."""
 
     def __init__(self, config: dict) -> None:
         super().__init__(config)
-        self.preview_model: Magi2PreviewModel | None = None
-        self.refiner_model: Magi2RefinerModel | None = None
+        self.preview_model = None
+        self.refiner_model = None
         self.text_encoder: Magi2Qwen35Encoder | None = None
         self.image_vae: Magi2WanImageVAE | None = None
         self.turbo_vae = None
         self.audio_vae = None
-        self.scheduler: Magi2Scheduler | None = None
+        self.stage_offload = config.get("stage_offload", True) and not config.get("cpu_offload", False)
 
     def init_scheduler(self) -> None:
         self.scheduler = Magi2Scheduler(self.config)
 
-    @ProfilingContext4DebugL2("Load models")
-    def load_model(self) -> None:
-        self.preview_model = Magi2PreviewModel(
-            model_path=self.config["preview_ckpt"],
-            config=self.config,
-            device=self.device,
-            param_dtype=self.param_dtype,
-            sp_group=self.sp_group,
-            ep_group=self.ep_group,
-        )
-        if self.config.get("load_refiner", True):
-            self.refiner_model = Magi2RefinerModel(
-                model_path=self.config["refiner_ckpt"],
-                config=self.config,
-                device=self.device,
-                param_dtype=self.param_dtype,
-                sp_group=self.sp_group,
-            )
-
+    def _load_codecs(self):
         self.text_encoder = Magi2Qwen35Encoder(
             checkpoint_dir=self.config["text_encoder_ckpt"],
             device=self.device,
@@ -128,24 +101,31 @@ class Magi2PreviewRunner(Magi2BaseRunner):
 
     def _encode_ref_images(
         self,
-        images: list[Image.Image],
+        image_path,
         *,
         preview_height: int,
         preview_width: int,
     ) -> tuple[torch.Tensor | None, list[tuple[int, int]], list[int]]:
-        if not images:
+        if not image_path:
             return None, [], []
+        with sync_rank_errors("MAGI-2 reference image encoding"):
+            if self.is_main_process:
+                patches, latent_hw, counts = self.image_vae.encode_images(
+                    _load_pil_images(image_path),
+                    preview_height=preview_height,
+                    preview_width=preview_width,
+                )
 
-        def _encode_rank0():
-            assert self.image_vae is not None
-            return self.image_vae.encode_images(
-                images,
-                preview_height=preview_height,
-                preview_width=preview_width,
-            )
-
-        patches, latent_hw, counts = self.broadcast_rank0_object(_encode_rank0, label="preview image encoding")
-        return patches.to(self.device).contiguous(), latent_hw, counts
+        if self.world_size > 1:
+            meta = [tuple(patches.shape), latent_hw, counts] if self.is_main_process else [None, None, None]
+            dist.broadcast_object_list(meta, src=0)
+            shape, latent_hw, counts = meta
+            if not self.is_main_process:
+                patches = torch.empty(shape, dtype=torch.float32, device=self.device)
+            else:
+                patches = patches.to(self.device).contiguous()
+            dist.broadcast(patches, src=0)
+        return patches, latent_hw, counts
 
     def _build_packed_inputs(
         self,
@@ -172,6 +152,47 @@ class Magi2PreviewRunner(Magi2BaseRunner):
             ref_patch_counts=ref_patch_counts,
         )
         return layout, coords
+
+    def close(self) -> None:
+        self._clear_runtime_caches()
+        for mod in (self.preview_model, self.refiner_model, self.turbo_vae):
+            if mod is not None:
+                with suppress(Exception):
+                    mod.close()
+        super().close()
+
+
+class Magi2PreviewRunner(Magi2PreviewBaseRunner):
+    _WARMUP_SHAPES = (([512, 896], [1088, 1920]),)
+    _WARMUP_STEP_COUNT = 1
+    _WARMUP_PROMPTS = (
+        "A sunlit beach at sunset.",
+        "A red classic car drives smoothly down a winding misty mountain highway surrounded by tall emerald pine trees under soft morning sunlight.",
+    )
+
+    @ProfilingContext4DebugL2("Load models")
+    def load_model(self) -> None:
+        from lightx2v.models.networks.magi2.preview_model import Magi2PreviewModel
+        from lightx2v.models.networks.magi2.refiner_model import Magi2RefinerModel
+
+        self.preview_model = Magi2PreviewModel(
+            model_path=self.config["preview_ckpt"],
+            config=self.config,
+            device=self.device,
+            param_dtype=self.param_dtype,
+            sp_group=self.sp_group,
+            ep_group=self.ep_group,
+        )
+        if self.config.get("load_refiner", True):
+            self.refiner_model = Magi2RefinerModel(
+                model_path=self.config["refiner_ckpt"],
+                config=self.config,
+                device=self.device,
+                param_dtype=self.param_dtype,
+                sp_group=self.sp_group,
+            )
+
+        self._load_codecs()
 
     def _denoise_stage(
         self,
@@ -310,7 +331,7 @@ class Magi2PreviewRunner(Magi2BaseRunner):
         if req_enable_refiner and self.refiner_model is None:
             raise ValueError("enable_refiner=True requested, but Refiner weights were not loaded at startup (set load_refiner=true)")
 
-        images = _load_pil_images(getattr(input_info, "image_path", None))
+        images = getattr(input_info, "image_path", None)
         prompt = input_info.prompt
         if not prompt.strip():
             raise ValueError("MAGI-2-preview requires a non-empty prompt")
@@ -321,7 +342,7 @@ class Magi2PreviewRunner(Magi2BaseRunner):
         use_guidance = bool(self.config.get("enable_cfg", True))
 
         # Ensure Refiner is offloaded to pinned CPU during Stage 1 when stage_offload is active.
-        if self.config.get("stage_offload", True) and self.refiner_model is not None and not self.config.get("cpu_offload", False):
+        if self.stage_offload and self.refiner_model is not None:
             self.refiner_model.offload_to_cpu()
 
         with ProfilingContext4DebugL2("Run Encoders"):
@@ -349,7 +370,7 @@ class Magi2PreviewRunner(Magi2BaseRunner):
                     num_ref_images=len(ref_patch_counts),
                 )
 
-        if self.config.get("stage_offload", True) and not self.config.get("cpu_offload", False):
+        if self.stage_offload:
             self.preview_model.load_to_device()
 
         preview_arch = self.preview_model.arch_config
@@ -405,10 +426,10 @@ class Magi2PreviewRunner(Magi2BaseRunner):
 
         # Stage 2: Refiner (1080p)
         if req_enable_refiner:
-            clear_magi2_runtime_caches()
+            self._clear_runtime_caches()
             torch_device_module.empty_cache()
             assert self.refiner_model is not None
-            if self.config.get("stage_offload", True) and not self.config.get("cpu_offload", False):
+            if self.stage_offload:
                 self.preview_model.offload_to_cpu()
                 self.refiner_model.load_to_device()
 
@@ -448,11 +469,11 @@ class Magi2PreviewRunner(Magi2BaseRunner):
                 stage_name="Stage 2",
             )
 
-            if self.config.get("stage_offload", True) and not self.config.get("cpu_offload", False):
+            if self.stage_offload:
                 self.refiner_model.offload_to_cpu()
 
         use_turbo = bool(self.config.get("use_turbo_vae", True))
-        clear_magi2_runtime_caches()
+        self._clear_runtime_caches()
 
         # Decode Video + Audio
         active_grid = self.scheduler.active_grid
@@ -472,12 +493,14 @@ class Magi2PreviewRunner(Magi2BaseRunner):
                         frames_thwc = None
                     else:
                         assert self.turbo_vae is not None
-                        frames_thwc = self.turbo_vae.decode_to_uint8(video_grid_5d, parallel=bool(self.config.get("vae_decode_parallel", True)))
+                        frames_thwc = self.turbo_vae.decode_to_uint8(
+                            video_grid_5d, parallel=bool(self.config.get("vae_decode_parallel", True)), owned_output=getattr(input_info, "return_result_tensor", False)
+                        )
                 else:
                     if not self.is_main_process:
                         frames_thwc = None
                     else:
-                        if self.config.get("stage_offload", True) and not self.config.get("cpu_offload", False):
+                        if self.stage_offload:
                             self.preview_model.offload_to_cpu()
                         assert self.image_vae is not None
                         frames_thwc = self.image_vae.decode_to_uint8(video_grid_5d)
@@ -529,16 +552,8 @@ class Magi2PreviewRunner(Magi2BaseRunner):
             finally:
                 self.clear_warmup_state()
 
-        if self.config.get("stage_offload", True) and not self.config.get("cpu_offload", False):
+        if self.stage_offload:
             if self.refiner_model is not None:
                 self.refiner_model.offload_to_cpu()
             if self.preview_model is not None:
                 self.preview_model.load_to_device()
-
-    def close(self) -> None:
-        clear_magi2_runtime_caches()
-        for mod in (self.preview_model, self.refiner_model, self.turbo_vae):
-            if mod is not None:
-                with suppress(Exception):
-                    mod.close()
-        super().close()

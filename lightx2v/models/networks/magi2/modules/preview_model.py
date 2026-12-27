@@ -20,8 +20,8 @@ from lightx2v.models.networks.magi2.packing import (
     pad_local_rows,
 )
 
-from ..checkpoint_io import Magi2ExpertShard, check_magi2_preview_arch, resolve_preview_arch_config
-from .loader import _fp32_param_names, load_dit_weights_from_dir
+from ..checkpoint_io import Magi2ExpertShard, check_magi2_preview_arch, is_preview_fp32_key, resolve_preview_arch_config
+from .loader import load_dit_weights_from_dir
 
 
 class Magi2PreviewModel(Magi2DiTBase):
@@ -114,13 +114,10 @@ class Magi2PreviewModel(Magi2DiTBase):
         self._log_param_summary(f"preview (ep={shard.ep_size})", self)
 
     def _weight_sizes(self, param_dtype: torch.dtype) -> tuple[int, dict[int, int]]:
-        fp32_names = _fp32_param_names(self)
-
         def _mod_bytes(prefix: str, mod: nn.Module) -> int:
             total = 0
             for name, t in chain(mod.named_parameters(), mod.named_buffers()):
-                full = f"{prefix}.{name}"
-                elem_size = 4 if full in fp32_names else param_dtype.itemsize
+                elem_size = 4 if is_preview_fp32_key(f"{prefix}.{name}") else param_dtype.itemsize
                 total += t.numel() * elem_size
             return total
 

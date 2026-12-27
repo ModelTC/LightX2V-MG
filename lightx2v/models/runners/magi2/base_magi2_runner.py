@@ -67,11 +67,11 @@ class Magi2BaseRunner(BaseRunner):
 
     def __init__(self, config: dict) -> None:
         super().__init__(config)
-        self.param_dtype = GET_DTYPE()
+        self.param_dtype = torch.bfloat16 if "model_variant" in config else GET_DTYPE()
         if self.param_dtype != torch.bfloat16:
             raise ValueError(f"MAGI-2 requires DTYPE=BF16, got {self.param_dtype}")
 
-        torch.set_float32_matmul_precision("high")
+        torch.set_float32_matmul_precision("highest" if config.get("model_variant") == "base" else "high")
         self.device = torch.device(AI_DEVICE, int(torch_device_module.current_device()))
         self.world_size = dist.get_world_size() if dist.is_initialized() else 1
         self.global_rank = dist.get_rank() if dist.is_initialized() else 0
@@ -83,6 +83,7 @@ class Magi2BaseRunner(BaseRunner):
         self.cfg_p_size: int = 1
         self.cfg_rank: int = 0
         self.scheduler = None
+        self.sample_rate = int(config.get("audio_sampling_rate", 44100))
 
     def get_output_extension(self, input_info) -> str:
         return ".mp4"
@@ -113,7 +114,7 @@ class Magi2BaseRunner(BaseRunner):
         mesh = self.config.get("device_mesh")
         if mesh is not None and self.config.get("seq_parallel", False):
             self.sp_group = mesh.get_group("seq_p")
-        elif self.world_size > 1:
+        elif self.world_size > 1 and not self.config.get("cfg_parallel", False):
             self.sp_group = dist.group.WORLD
 
         if mesh is not None and self.config.get("cfg_parallel", False):
@@ -126,7 +127,7 @@ class Magi2BaseRunner(BaseRunner):
             self.cfg_rank = 0
 
         sp_size = 1 if self.sp_group is None else dist.get_world_size(self.sp_group)
-        ep_size = int((self.config.get("parallel") or {}).get("ep_size", sp_size))
+        ep_size = int(self.config.get("ep_size", (self.config.get("parallel") or {}).get("ep_size", sp_size)))
         if ep_size == 1:
             self.ep_group = None
         elif ep_size == sp_size:
@@ -176,13 +177,13 @@ class Magi2BaseRunner(BaseRunner):
                 if self.world_size > 1:
                     dist.barrier()
 
-                if input_info.return_result_tensor:
+                if getattr(input_info, "return_result_tensor", False):
                     result = (
                         {
                             "video": frames_thwc,
                             "audio": audio_waveform,
                             "fps": fps,
-                            "sampling_rate": int(self.config.get("audio_sampling_rate", 44100)),
+                            "sampling_rate": self.sample_rate,
                         }
                         if self.is_main_process
                         else {"video": None, "audio": None}
@@ -192,14 +193,14 @@ class Magi2BaseRunner(BaseRunner):
                     return result
 
                 out_path = input_info.save_result_path
-                if self.is_main_process and out_path:
+                if self.is_main_process and out_path and frames_thwc is not None:
                     with ProfilingContext4DebugL2("Finish Audio-Video Output"):
                         logger.info("🎬 Start to save video 🎬")
                         save_av_mp4(
                             frames_thwc=frames_thwc,
                             fps=fps,
                             audio_waveform=audio_waveform,
-                            audio_sample_rate=int(self.config.get("audio_sampling_rate", 44100)),
+                            audio_sample_rate=self.sample_rate,
                             output_path=out_path,
                             video_codec_options=self.config.get("video_codec_options"),
                         )
@@ -225,11 +226,15 @@ class Magi2BaseRunner(BaseRunner):
         if caching != "NoCaching":
             raise NotImplementedError(f"{model_cls} warmup does not support feature_caching={caching!r}")
 
-    def clear_warmup_state(self) -> None:
-        """Clear request-scoped caches and scheduler state while preserving warm CUDA allocator blocks."""
+    @staticmethod
+    def _clear_runtime_caches():
         from lightx2v.models.networks.magi2.kernels import clear_magi2_runtime_caches
 
         clear_magi2_runtime_caches()
+
+    def clear_warmup_state(self) -> None:
+        """Clear request-scoped caches and scheduler state while preserving warm CUDA allocator blocks."""
+        self._clear_runtime_caches()
         if self.scheduler is not None:
             self.scheduler.clear()
         self.input_info = None
@@ -256,10 +261,7 @@ class Magi2BaseRunner(BaseRunner):
         self._maybe_freeze_gc()
 
     def end_run(self) -> None:
-        # Also release request-scoped communication state if denoising was cancelled.
-        from lightx2v.models.networks.magi2.kernels import clear_magi2_runtime_caches
-
-        clear_magi2_runtime_caches()
+        self._clear_runtime_caches()
         if self.scheduler is not None:
             self.scheduler.clear()
         self.input_info = None

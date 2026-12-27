@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 import torch
 
 from .output_spec import MAGI2_AUDIO_DOWNSAMPLE, MAGI2_AUDIO_LATENT_FPS, MAGI2_AUDIO_SAMPLE_RATE, MAGI2_FPS, MAGI2_FRAME_RATES, MAGI2_SIZES
-from .packing import MAGI2_MODALITY_AUDIO, MAGI2_MODALITY_TEXT, MAGI2_MODALITY_VIDEO
+from .packing import MAGI2_MODALITY_AUDIO, MAGI2_MODALITY_TEXT, MAGI2_MODALITY_VIDEO, cached_modality_runs, sinusoidal_embedding_1d, sp_shard_plan
 
 MAGI2_TIME_POS_FPS: float = 5.0
 MAGI2_REFERENCE_VIDEO_FPS: float = 12.5
@@ -70,11 +70,7 @@ def flatten_video_tokens(latent: torch.Tensor) -> torch.Tensor:
 
 def sinusoidal_embedding_1d_scaled(dim: int, position: torch.Tensor) -> torch.Tensor:
     """Official MAGI-2 sinusoidal diffusion-time embedding for `position` in `[0, 1]`."""
-    pos = position.float() * 1000.0
-    half = dim // 2
-    freqs = torch.exp(-math.log(10000.0) * torch.arange(half, dtype=torch.float32, device=pos.device) / half)
-    args = pos[:, None] * freqs[None]
-    return torch.cat([torch.cos(args), torch.sin(args)], dim=-1)
+    return sinusoidal_embedding_1d(dim, position.float() * 1000.0)
 
 
 def get_coords(
@@ -246,8 +242,9 @@ class Magi2OfficialSequence:
 
         sizes = [self.V, self.A, self.L] + [rows.shape[0] for _, rows in chunks]
         self.valid = sum(sizes)
-        self.total = math.ceil(self.valid / sp_size) * sp_size
-        pad = self.total - self.valid
+        self.plan = sp_shard_plan(self.valid, sp_size, sp_rank)
+        pad = self.plan.num_pad
+        self.total = self.valid + pad
 
         modality_kinds = [MAGI2_MODALITY_VIDEO, MAGI2_MODALITY_AUDIO, MAGI2_MODALITY_TEXT] + [m for m, _ in chunks] + [MAGI2_MODALITY_TEXT]
         # Shapes are known on the host. Prepare row indices once for every denoising step.
@@ -272,33 +269,30 @@ class Magi2OfficialSequence:
             dim=0,
         )
 
-        # Static reference latent buffer for the full sequence, then slice once for this SP rank.
-        full_static_x = torch.zeros(self.total, 64, dtype=torch.float32, device=device)
+        self.local_len = self.plan.local_len
+        self.local_start = sp_rank * self.local_len
+        self.local_end = self.local_start + self.local_len
+
+        # Only allocate the static rows owned by this rank.
+        self.local_static_x = torch.zeros(self.local_len, 64, dtype=torch.float32, device=device)
         offset = self.V + self.A + self.L
         for _, rows in chunks:
-            n_rows = rows.shape[0]
-            full_static_x[offset : offset + n_rows, : rows.shape[1]] = rows.float()
-            offset += n_rows
-        full_text = torch.cat([text.to(device=device), text.new_zeros(pad, text.shape[1], device=device)], dim=0)
-
-        share = self.total // sp_size
-        self.local_start = sp_rank * share
-        self.local_end = (sp_rank + 1) * share
-        self.local_len = share
-
-        is_text = full_modality == MAGI2_MODALITY_TEXT
-        text_lo = int(is_text[: self.local_start].sum().item())
-        text_hi = int(is_text[: self.local_end].sum().item())
-
-        from .kernels import cached_modality_runs
+            lo = max(offset, self.local_start)
+            hi = min(offset + len(rows), self.local_end)
+            if lo < hi:
+                self.local_static_x[lo - self.local_start : hi - self.local_start, : rows.shape[1]] = rows[lo - offset : hi - offset]
+            offset += len(rows)
 
         local_ids = full_modality[self.local_start : self.local_end]
         self.local_modality = local_ids.to(device)
         self.local_rows = {kind: (local_ids == kind).nonzero().flatten().to(device) for kind in set(modality_kinds)}
         cached_modality_runs(self.local_modality, host_ids=local_ids)
         self.local_coords = full_coords[self.local_start : self.local_end].contiguous()
-        self.local_static_x = full_static_x[self.local_start : self.local_end].contiguous()
-        self.local_text = full_text[text_lo:text_hi].contiguous()
+        start = max(0, self.local_start - self.V - self.A)
+        end = min(self.L, self.local_end - self.V - self.A)
+        self.local_text = text[start : max(start, end)].to(device).contiguous()
+        if self.plan.local_pad:
+            self.local_text = torch.nn.functional.pad(self.local_text, (0, 0, 0, self.plan.local_pad))
 
         # Precompute exact local overlap ranges for dynamic video & audio rows (zero runtime syncs).
         self._v_dst_lo = max(0, 0 - self.local_start)
@@ -312,7 +306,14 @@ class Magi2OfficialSequence:
         self._a_src_lo = max(0, self.local_start - a_global_lo)
         self._a_src_hi = min(self.A, self.local_end - a_global_lo)
 
-        self._valid_local_end = max(0, min(self.local_len, self.valid - self.local_start))
+        self._valid_local_end = self.plan.local_real_len
+
+    def copy_step_latents(self, out, video_tokens, audio_tokens):
+        """Copy only the generated rows owned by this sequence-parallel rank."""
+        if self._v_src_hi > self._v_src_lo:
+            out[self._v_dst_lo : self._v_dst_hi, : video_tokens.shape[1]] = video_tokens[self._v_src_lo : self._v_src_hi]
+        if audio_tokens is not None and self._a_src_hi > self._a_src_lo:
+            out[self._a_dst_lo : self._a_dst_hi, : audio_tokens.shape[1]] = audio_tokens[self._a_src_lo : self._a_src_hi]
 
     def build_local_step_inputs(
         self,
@@ -324,18 +325,15 @@ class Magi2OfficialSequence:
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Build `(x_local [s, 64], time_features_local [s, time_channel_dim])` for one step."""
         x_local = self.local_static_x.clone()
+        self.copy_step_latents(x_local, video_tokens, audio_tokens)
         raw_t = torch.zeros(self.local_len, dtype=torch.float32, device=self.device)
 
         if self._v_src_hi > self._v_src_lo:
-            v_slice = video_tokens[self._v_src_lo : self._v_src_hi]
-            x_local[self._v_dst_lo : self._v_dst_hi, : v_slice.shape[1]] = v_slice.float()
             # Map token indices to frame indices via integer division by H*W.
             v_all_t = video_t_per_frame.float().to(self.device).repeat_interleave(self.hw)
             raw_t[self._v_dst_lo : self._v_dst_hi] = v_all_t[self._v_src_lo : self._v_src_hi]
 
         if audio_tokens is not None and self._a_src_hi > self._a_src_lo:
-            a_slice = audio_tokens[self._a_src_lo : self._a_src_hi]
-            x_local[self._a_dst_lo : self._a_dst_hi, : a_slice.shape[1]] = a_slice.float()
             raw_t[self._a_dst_lo : self._a_dst_hi] = float(audio_t)
 
         time_features = sinusoidal_embedding_1d_scaled(self.time_channel_dim, raw_t)

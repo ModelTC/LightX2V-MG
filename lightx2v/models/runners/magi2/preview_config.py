@@ -5,7 +5,8 @@ from __future__ import annotations
 
 import os
 
-from lightx2v.models.runners.magi2.config import configure_expert_parallelism
+from lightx2v.models.runners.magi2.config import _require_path, configure_expert_parallelism
+from lightx2v.models.runners.magi2.request_spec import MAGI2_PREVIEW_COMMON
 from lightx2v.utils.set_config import merge_config
 
 MAGI2_NEGATIVE_PROMPT = (
@@ -31,19 +32,13 @@ MAGI2_NEGATIVE_PROMPT = (
 )
 
 
-def _require_path(path: str, label: str) -> str:
-    if not os.path.exists(path):
-        raise FileNotFoundError(f"MAGI-2-preview missing {label} at {path}")
-    return path
-
-
 def load_config(deployment_config: dict) -> dict:
-    if "model_variant" in deployment_config:
-        from .module_config import load_config as load_module_config
-
+    modules = "model_variant" in deployment_config
+    if modules:
         if deployment_config["model_variant"] != "preview":
             raise ValueError("magi2-preview requires model_variant=preview")
-        return load_module_config(deployment_config)
+        if (deployment_config.get("parallel") or {}).get("pp_size", 1) != 1:
+            raise ValueError("MAGI-2 does not support pipeline parallelism")
 
     import torch.distributed as dist
 
@@ -54,7 +49,7 @@ def load_config(deployment_config: dict) -> dict:
         raise ValueError("MAGI-2-preview requires model_path pointing to sand-ai/MAGI-2-preview")
 
     config = {
-        "model_cls": "magi2-preview",
+        "model_cls": "magi2" if modules else "magi2-preview",
         "load_refiner": True,
         "use_turbo_vae": True,
         "stage_offload": True,
@@ -66,29 +61,20 @@ def load_config(deployment_config: dict) -> dict:
         "preview_flow_shift": 7.0,
         "refiner_flow_shift": 5.0,
         "refiner_renoise_index": 220,
-        "audio_sampling_rate": 44100,
         "enable_cfg": True,
         "use_compile": True,
         "warmup": True,
-        "cpu_offload_block_contiguous": False,
-        "pre_post_resident": True,
-        "first_block_resident": True,
         "request_defaults": {
             "seed": 42,
             "negative_prompt": MAGI2_NEGATIVE_PROMPT,
             "size": [1088, 1920],
-            "preview_size": [512, 896],
-            "infer_steps": 100,
-            "refiner_steps": 5,
-            "guidance_scale": 5.0,
-            "audio_guidance_scale": 7.0,
-            "skimmed_guidance_scale": 3.0,
-            "use_skimmed_guidance": False,
-            "refiner_guidance_scale": 2.0,
-            "generate_audio": True,
-            "enable_refiner": True,
+            **{name: arg.input_info_default for name, arg in MAGI2_PREVIEW_COMMON.items()},
         },
     }
+    if modules:
+        config.update(magi2_overlap_ep=True, magi2_resident_budget_gb=24.0, magi2_block_resident_gb=0.0)
+    else:
+        config.update(audio_sampling_rate=44100, cpu_offload_block_contiguous=False, pre_post_resident=True, first_block_resident=True)
     config = merge_config(config, deployment_config)
 
     # Validate component checkpoints required for the enabled stages.
@@ -119,6 +105,10 @@ def load_config(deployment_config: dict) -> dict:
             "turbo_vae checkpoint",
         )
 
+    if modules:
+        for key in ("arch_json", "arch_overrides"):
+            if f"magi2_{key}" in config:
+                config[key] = config[f"magi2_{key}"]
     preview_arch = resolve_preview_arch_config(config["preview_ckpt"], config)
     if "audio_latent_fps" not in deployment_config:
         resized_meta = load_magi2_resized_meta(config["preview_ckpt"], config)
@@ -131,6 +121,8 @@ def load_config(deployment_config: dict) -> dict:
     cfg_p_size = int(parallel.get("cfg_p_size", 1))
     seq_p_size = int(parallel.get("seq_p_size", 1))
     tensor_p_size = int(parallel.get("tensor_p_size", 1))
+    if seq_p_size < 1 or (modules and parallel.get("seq_p_attn_type", "ulysses") != "ulysses"):
+        raise ValueError("MAGI-2 requires a positive seq_p_size and Ulysses attention")
     if tensor_p_size != 1:
         raise ValueError(f"MAGI-2-preview uses Ulysses SP + MoE EP and requires tensor_p_size=1, got {tensor_p_size}")
     if cfg_p_size not in (1, 2):
@@ -138,7 +130,19 @@ def load_config(deployment_config: dict) -> dict:
     if cfg_p_size == 2 and not config.get("enable_cfg", True):
         raise ValueError("MAGI-2-preview cfg_p_size=2 requires enable_cfg=true")
 
-    configure_expert_parallelism(config, seq_p_size, preview_arch.moe_num_heads)
+    if modules:
+        ep_size = int(config.get("ep_size", parallel.get("ep_size", seq_p_size)))
+        if ep_size < 1 or seq_p_size % ep_size or preview_arch.moe_num_heads % ep_size:
+            raise ValueError(f"MAGI-2 ep_size ({ep_size}) must divide seq_p_size ({seq_p_size}) and moe_num_heads ({preview_arch.moe_num_heads})")
+        config["ep_size"] = ep_size
+        if config["load_refiner"]:
+            from lightx2v.models.networks.magi2.arch_config import Magi2RefinerArchConfig
+
+            refiner = Magi2RefinerArchConfig()
+            if refiner.num_attention_heads % seq_p_size or refiner.num_query_groups % seq_p_size:
+                raise ValueError(f"MAGI-2 seq_p_size ({seq_p_size}) must divide Refiner attention heads ({refiner.num_attention_heads}) and query groups ({refiner.num_query_groups})")
+    else:
+        configure_expert_parallelism(config, seq_p_size, preview_arch.moe_num_heads)
     if preview_arch.num_attention_heads % seq_p_size != 0 or preview_arch.num_query_groups % seq_p_size != 0:
         raise ValueError(f"MAGI-2-preview seq_p_size ({seq_p_size}) must divide num_attention_heads ({preview_arch.num_attention_heads}) and num_query_groups ({preview_arch.num_query_groups})")
 

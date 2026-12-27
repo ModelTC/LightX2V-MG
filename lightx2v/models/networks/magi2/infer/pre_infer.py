@@ -7,7 +7,6 @@ import math
 
 import torch
 import torch.distributed as dist
-from torch.utils.weak import WeakTensorKeyDictionary
 
 from lightx2v.models.networks.magi2.arch_config import (
     Magi2ArchConfig,
@@ -31,35 +30,14 @@ from lightx2v.models.networks.magi2.packing import (
     Magi2SegmentLayout,
     cached_block_scan_order,
     cached_ffa_ranges,
+    fourier_rope,
+    freq_bands,
     local_row_range,
+    local_rows,
     pad_local_rows,
+    sinusoidal_embedding_1d,
 )
 from lightx2v.models.networks.magi2.weights.pre_weights import Magi2PreWeights, Magi2PreviewPreWeights
-
-_LOCAL_ROWS_CACHE = WeakTensorKeyDictionary()
-
-
-def freq_bands(num_bands: int, temperature: float = 10000.0) -> torch.Tensor:
-    exp = torch.arange(num_bands, dtype=torch.float32) / num_bands
-    return 1.0 / (temperature**exp)
-
-
-def sinusoidal_embedding_1d(dim: int, position: torch.Tensor) -> torch.Tensor:
-    half = dim // 2
-    position = position.float()
-    div = torch.exp(-math.log(10000.0) * torch.arange(half, dtype=torch.float32, device=position.device) / half)
-    angles = position.unsqueeze(-1) * div.unsqueeze(0)
-    return torch.cat((angles.cos(), angles.sin()), dim=-1)
-
-
-def _local_rows(index: torch.Tensor, lo: int, hi: int) -> tuple[torch.Tensor, torch.Tensor]:
-    cached = _LOCAL_ROWS_CACHE.get(index)
-    if cached is not None and cached[0] == (lo, hi):
-        return cached[1]
-    keep = ((index >= lo) & (index < hi)).nonzero().flatten()
-    rows = (keep, index.index_select(0, keep) - lo)
-    _LOCAL_ROWS_CACHE[index] = ((lo, hi), rows)
-    return rows
 
 
 class Magi2PreInfer:
@@ -81,19 +59,7 @@ class Magi2PreInfer:
         if bands is None:
             bands = self._bands_cpu.to(coords.device)
             self._bands_by_device[coords.device] = bands
-        first = 1 if self.multimodal_rope else 0
-        thw = coords[:, first : first + 3]
-        sizes = coords[:, first + 3 : first + 6]
-        refs = coords[:, first + 6 : first + 9]
-        scales = (refs - 1.0) / (sizes - 1.0)
-        scales = torch.where((refs == 1.0) & (sizes == 1.0), torch.ones_like(scales), scales)
-        centers = (sizes - 1.0) / 2.0
-        centers = torch.cat([torch.zeros_like(centers[:, :1]), centers[:, 1:]], dim=1)
-        pos = (thw - centers) * scales
-        if self.multimodal_rope:
-            pos = torch.cat([coords[:, :1], pos], dim=-1)
-        proj = pos.unsqueeze(-1) * bands
-        return torch.cat((proj.sin(), proj.cos()), dim=1).flatten(1)
+        return fourier_rope(coords, bands, multimodal=self.multimodal_rope)
 
     @torch.no_grad()
     def infer(
@@ -153,18 +119,6 @@ class Magi2PreviewPreInfer:
         self.stream_dim = arch.residual_stream_dim
         self.time_channel_dim = arch.time_channel_dim
 
-    @staticmethod
-    def _rope(coords: torch.Tensor, bands: torch.Tensor) -> torch.Tensor:
-        positions = coords[:, 0:3]
-        sizes = coords[:, 3:6]
-        refs = coords[:, 6:9]
-        scales = (refs - 1) / (sizes - 1)
-        scales = torch.where((refs == 1) & (sizes == 1), torch.ones_like(scales), scales)
-        centers = (sizes - 1) / 2
-        centers = torch.cat([torch.zeros_like(centers[:, :1]), centers[:, 1:]], dim=1)
-        proj = (positions - centers).unsqueeze(-1) * scales.unsqueeze(-1) * bands
-        return torch.cat((proj.sin(), proj.cos()), dim=1).flatten(1)
-
     @torch.no_grad()
     def infer_preview(
         self,
@@ -185,7 +139,7 @@ class Magi2PreviewPreInfer:
 
         def embed(index, inputs, embedder):
             if row_range is not None:
-                keep, local_idx = _local_rows(index, lo, hi)
+                keep, local_idx = local_rows(index, lo, hi)
                 if keep.numel() == 0:
                     return
                 inputs = inputs.index_select(0, keep)
@@ -206,7 +160,7 @@ class Magi2PreviewPreInfer:
             time_embed = sinusoidal_embedding_1d(self.time_channel_dim, timestep[lo:hi])
             rows[:, : self.time_channel_dim] = time_embed.to(rows.dtype)
 
-        rope = self._rope(coords[lo:hi], weights.rope_bands.tensor)
+        rope = fourier_rope(coords[lo:hi], weights.rope_bands.tensor)
         modality_ids = layout.modality_ids[lo:hi]
         rows, rope, modality_ids = pad_local_rows(plan, rows, rope, modality_ids)
         streams = rows.to(self.param_dtype).reshape(rows.shape[0], self.arch.num_stream, self.arch.hidden_size)
@@ -256,7 +210,7 @@ class Magi2PreviewPreInfer:
             pos = t_mask.nonzero().flatten()
             rows.index_copy_(0, pos, weights.text_embedder.apply(text_embeds.index_select(0, orig_indices.index_select(0, pos) - t_start).float()))
 
-        rope = self._rope(coords.index_select(0, orig_indices), weights.rope_bands.tensor)
+        rope = fourier_rope(coords.index_select(0, orig_indices), weights.rope_bands.tensor)
         modality_ids = layout.modality_ids.index_select(0, orig_indices)
         rows = rows.to(self.param_dtype)
 

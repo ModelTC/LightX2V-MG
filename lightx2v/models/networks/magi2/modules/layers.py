@@ -8,12 +8,11 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.utils.weak import WeakTensorKeyDictionary
 
 from lightx2v_platform.ops.magi2 import get_op
 
 from ..arch_config import Magi2PreviewArchConfig, Magi2RefinerArchConfig
-from ..packing import Magi2SegmentLayout
+from ..packing import Magi2SegmentLayout, fourier_rope, freq_bands, local_rows, sinusoidal_embedding_1d
 from .kernels import (
     magi2_ep_moe_overlapped_op,
     magi2_fa3_sink_attn_qkv_op,
@@ -25,20 +24,6 @@ from .kernels import (
     register_process_group,
     swiglu7_interleaved,
 )
-
-_LOCAL_ROWS_CACHE = WeakTensorKeyDictionary()
-
-
-def local_rows(index: torch.Tensor, lo: int, hi: int) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return `(keep_indices, local_offsets)` for rows in `[lo, hi)`."""
-    cached = _LOCAL_ROWS_CACHE.get(index)
-    if cached is not None and cached[0] == (lo, hi):
-        return cached[1]
-    keep = ((index >= lo) & (index < hi)).nonzero().flatten()
-    rows = (keep, index.index_select(0, keep) - lo)
-    _LOCAL_ROWS_CACHE[index] = ((lo, hi), rows)
-    return rows
-
 
 # ---------------------------------------------------------------------------
 # Modality-Aware Linear & RMSNorm
@@ -84,11 +69,6 @@ class Magi2ModalityRMSNorm(nn.Module):
 # ---------------------------------------------------------------------------
 
 
-def freq_bands(num_bands: int, temperature: float = 10000.0) -> torch.Tensor:
-    exp = torch.arange(num_bands, dtype=torch.float32) / num_bands
-    return 1.0 / (temperature**exp)
-
-
 class Magi2FourierRope(nn.Module):
     def __init__(self, num_bands: int) -> None:
         super().__init__()
@@ -96,24 +76,7 @@ class Magi2FourierRope(nn.Module):
         self.bands = nn.Parameter(freq_bands(num_bands))
 
     def forward(self, coords: torch.Tensor) -> torch.Tensor:
-        positions, sizes, refs = coords[:, -9:].split(3, dim=1)
-        scales = (refs - 1) / (sizes - 1)
-        scales = torch.where((refs == 1) & (sizes == 1), torch.ones_like(scales), scales)
-        centers = (sizes - 1) / 2
-        centers = torch.cat([torch.zeros_like(centers[:, :1]), centers[:, 1:]], dim=1)
-        pos = (positions - centers) * scales
-        if coords.shape[1] == 10:
-            pos = torch.cat((coords[:, :1], pos), dim=1)
-        proj = pos.unsqueeze(-1) * self.bands
-        return torch.cat((proj.sin(), proj.cos()), dim=1).flatten(1)
-
-
-def sinusoidal_embedding_1d(dim: int, position: torch.Tensor) -> torch.Tensor:
-    half = dim // 2
-    position = position.float()
-    div = torch.exp(-math.log(10000.0) * torch.arange(half, dtype=torch.float32, device=position.device) / half)
-    angles = position.unsqueeze(-1) * div.unsqueeze(0)
-    return torch.cat((angles.cos(), angles.sin()), dim=-1)
+        return fourier_rope(coords, self.bands, multimodal=coords.shape[1] == 10)
 
 
 class Magi2PreAdapter(nn.Module):
@@ -707,11 +670,12 @@ class Magi2RefinerBlock(nn.Module):
 class ForwardContext:
     """A rank's stable modality order for grouped projections and inverse order for attention."""
 
-    def __init__(self, modality: torch.Tensor, valid: int):
+    def __init__(self, modality: torch.Tensor, valid: int, local_rows):
         self.modality = modality
-        self.perm = torch.argsort(modality, stable=True)
+        groups = [local_rows[i] for i in range(3)]
+        self.perm = torch.cat(groups)
         self.inv_perm = torch.argsort(self.perm)
-        self.sizes = torch.bincount(modality, minlength=3).tolist()
+        self.sizes = [len(rows) for rows in groups]
         self.valid = valid
 
 

@@ -3,9 +3,9 @@
 import torch
 from torch import nn
 
+from ..arch_config import Magi2ArchConfig
 from ..checkpoint_io import Magi2ExpertShard
 from ..packing import gather_packed_rows
-from .arch_config import Magi2ArchConfig
 from .base_model import Magi2DiTBase
 from .branches import Attention, MoELayer
 from .layers import GroupedLinear, HyperConnection, RMSNorm, swiglu7, unscaled_rms
@@ -13,10 +13,10 @@ from .loader import load_magi2_weights
 
 
 class DenseMLP(nn.Module):
-    def __init__(self, arch):
+    def __init__(self, arch, fused):
         super().__init__()
-        h, f = arch.hidden_size, arch.intermediate_size
-        self.fused = arch.fused_ops
+        h, f = arch.hidden_size, arch.dense_intermediate_size
+        self.fused = fused
         self.pre_norm = RMSNorm(h, 3)
         self.gate_up_proj = GroupedLinear(h, 2 * f, 3)
         self.down_proj = GroupedLinear(f, h, 3)
@@ -28,15 +28,16 @@ class DenseMLP(nn.Module):
 
 
 class Magi2Block(nn.Module):
-    def __init__(self, arch, layer_idx, sp_group):
+    def __init__(self, arch, layer_idx, sp_group, config):
         super().__init__()
+        fused = config.get("fused_ops", False)
         dense = layer_idx in arch.mm_layers
         modalities = 3 if dense else 1
         self.streams = arch.num_stream
-        self.mhc_attn = HyperConnection(self.streams, arch.hidden_size, modalities, arch.fused_ops)
-        self.mhc_mlp = HyperConnection(self.streams, arch.hidden_size, modalities, arch.fused_ops)
-        self.attention = Attention(arch, modalities, sp_group)
-        self.mlp = DenseMLP(arch) if dense else MoELayer(arch, sp_group)
+        self.mhc_attn = HyperConnection(self.streams, arch.hidden_size, modalities, fused)
+        self.mhc_mlp = HyperConnection(self.streams, arch.hidden_size, modalities, fused)
+        self.attention = Attention(arch, modalities, sp_group, config.get("attention_backend", "auto"))
+        self.mlp = DenseMLP(arch, fused) if dense else MoELayer(arch, sp_group, config)
 
     def forward(self, x, rope, ctx):
         s = x.view(len(x), self.streams, -1)
@@ -86,20 +87,15 @@ class PostAdapter(nn.Module):
 class Magi2Model(Magi2DiTBase):
     def __init__(self, config, device, sp_group):
         super().__init__()
-        arch = Magi2ArchConfig(
-            moe_backend=config.get("moe_backend", "torch"),
-            moe_chunk_size=config.get("moe_chunk_size", 0),
-            fused_ops=config.get("fused_ops", False),
-            attention_backend=config.get("attention_backend", "auto"),
-        )
+        arch = Magi2ArchConfig()
         parallel = config.get("parallel") or {}
-        shard = Magi2ExpertShard.from_group(ep_group=sp_group, num_heads=arch.num_heads, num_experts=arch.num_experts)
-        if arch.num_heads_kv % shard.ep_size:
-            raise ValueError(f"MAGI-2 SP size {shard.ep_size} must divide {arch.num_heads_kv} KV heads")
+        shard = Magi2ExpertShard.from_group(ep_group=sp_group, num_heads=arch.moe_num_heads, num_experts=arch.moe_num_experts)
+        if arch.num_query_groups % shard.ep_size:
+            raise ValueError(f"MAGI-2 SP size {shard.ep_size} must divide {arch.num_query_groups} KV heads")
 
         with torch.device("meta"):
             self.pre_adapter = PreAdapter(arch)
-            self.blocks = nn.ModuleList(Magi2Block(arch, i, sp_group) for i in range(arch.num_layers))
+            self.blocks = nn.ModuleList(Magi2Block(arch, i, sp_group, config) for i in range(arch.num_layers))
             self.post_adapter = PostAdapter(arch)
 
         offload = config.get("cpu_offload", False)
@@ -129,9 +125,9 @@ class Magi2Model(Magi2DiTBase):
         return block(state, rope, ctx)
 
     @torch.no_grad()
-    def forward(self, seq, time_features):
+    def forward(self, seq):
         def run():
-            hidden = self.pre_adapter(seq.x[seq.rows], seq.local_text, time_features[seq.rows], seq.ctx)
+            hidden = self.pre_adapter(seq.local_static_x, seq.local_text, seq.features, seq.ctx)
             hidden = self._run_blocks(hidden, (seq.rope, seq.ctx))
             return gather_packed_rows(self.post_adapter(hidden, seq.ctx), seq.plan, self.sp_group)
 

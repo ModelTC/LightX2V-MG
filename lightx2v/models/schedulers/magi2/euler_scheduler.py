@@ -39,6 +39,7 @@ class Magi2EulerScheduler(BaseScheduler):
         self.video_grid: tuple[int, int, int] | None = None
         self.video_ts: torch.Tensor | None = None
         self.audio_ts: torch.Tensor | None = None
+        self.video_dt = self.audio_dt = None
         self.num_steps: int = 0
 
     def clear(self) -> None:
@@ -49,12 +50,13 @@ class Magi2EulerScheduler(BaseScheduler):
         self.video_grid = None
         self.video_ts = None
         self.audio_ts = None
+        self.video_dt = self.audio_dt = None
         self.num_steps = 0
 
     def _hold_first_frame(self) -> None:
         if self.first_frame_tokens is not None and self.video_latents is not None:
             hw = self.first_frame_tokens.shape[0]
-            self.video_latents = torch.cat([self.first_frame_tokens.to(self.video_latents), self.video_latents[hw:]], dim=0)
+            self.video_latents[:hw].copy_(self.first_frame_tokens)
 
     def init_request(
         self,
@@ -89,6 +91,8 @@ class Magi2EulerScheduler(BaseScheduler):
 
         self.video_ts = shifted_schedule(self.num_steps, v_shift)
         self.audio_ts = shifted_schedule(self.num_steps, a_shift)
+        self.video_dt = (self.video_ts[:-1] - self.video_ts[1:]).to(device)
+        self.audio_dt = (self.audio_ts[:-1] - self.audio_ts[1:]).to(device)
         self._hold_first_frame()
 
     def prepare_step(self, step_idx: int) -> tuple[torch.Tensor, float]:
@@ -108,9 +112,9 @@ class Magi2EulerScheduler(BaseScheduler):
         pred_audio: torch.Tensor | None = None,
     ) -> None:
         assert self.video_latents is not None and self.video_ts is not None and self.audio_ts is not None
-        dt_v = (self.video_ts[step_idx] - self.video_ts[step_idx + 1]).to(self.video_latents.device)
+        dt_v = self.video_dt[step_idx]
         self.video_latents = self.video_latents - pred_video * dt_v
         self._hold_first_frame()
         if pred_audio is not None and self.audio_latents is not None:
-            dt_a = (self.audio_ts[step_idx] - self.audio_ts[step_idx + 1]).to(self.audio_latents.device)
+            dt_a = self.audio_dt[step_idx]
             self.audio_latents = self.audio_latents - pred_audio * dt_a
