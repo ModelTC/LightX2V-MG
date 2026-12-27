@@ -1,19 +1,28 @@
 # SPDX-License-Identifier: Apache-2.0
 """MindIE-SD ``fused_mhmoe`` adapter for official MAGI-2 multi-head MoE layers (Ascend NPU).
 
-MindIE-SD performs no weight quantization: the caller owns the MAgi-2 mixed
+MindIE-SD performs no weight quantization: the caller owns the MAGI-2 mixed
 quantization business logic (routed W4A4 MXFP4 clip 7.25 + shared/modality W8A8
 MXFP8, both OCP group 32 with E8M0 scales) and hands already packed ``uint8``
-tensors plus scales to the 14-argument :func:`mindiesd.fused_mhmoe` entry
-through :class:`MHMoEQuantWeight` / :class:`SharedExpertWeights`.  Passing
-plain BF16 :class:`MHMoEWeight` / BF16 :class:`SharedExpertWeights` selects the
-native BF16 d512 kernel instead.
+tensors plus scales to MindIE-SD's two-phase public API:
 
-Three quantization paths are supported by this adapter:
+* :func:`mindiesd.prepare_mhmoe_weights` is called once per layer (cached in
+  :data:`_WEIGHTS_CACHE` keyed by the weight tensor addresses) and returns an
+  opaque :class:`mindiesd.MHMoEWeights` bundle.  The adapter splits the packed
+  ``[1 + num_modality, ...]`` shared/modality stack into ``shared_expert``
+  (slot 0) and ``modality_expert`` (slots 1..N); MindIE-SD re-merges the two
+  adjacent slices into the kernel stack, so the split is zero-copy.
+* :func:`mindiesd.fused_mhmoe` runs every forward with the cached bundle and
+  the per-request ``modality_group_sizes``.
+
+Two quantization paths are supported by this adapter:
 
 * ``moe_precision="mixed"``  : routed MXFP4 + shared/modality MXFP8;
-* ``moe_precision="w8a8"``   : routed + shared/modality all MXFP8 (``mxfp8_e4m3fn`` -> ``local_moe_ffn_w8a8`` d512);
 * ``moe_precision="bf16"``   : no quantization, BF16 routed + shared/modality.
+
+The former ``moe_precision="w8a8"`` path (all-MXFP8 routed) was removed from
+MindIE-SD's two-phase interface (only MXFP4 routed is accepted); it raises an
+explicit error here.
 
 The quantizers below are self-contained (ported from the removed MindIE-SD
 reference quantizers / vllm-omni ``mhmoe_quant.py``) and match the Ascend 950
@@ -24,8 +33,9 @@ device kernels bit-for-bit:
 * E8M0 scale exponent ``clamp((bits(amax * inv_max) + 0x7FFFFF) >> 23, 1, 253)``.
 
 Official MAGI-2 geometry is rectangular (hidden 6144, 16 heads x head_dim 512
-= split/merge dim 8192), so ``MHMoEConfig(hidden_size=6144)`` is passed
-explicitly while ``num_heads * head_dim`` stays 8192.
+= split/merge dim 8192); MindIE-SD derives ``num_heads`` from
+the split-linear output width and keeps ``hidden_size`` from the split-linear
+input width (``MHMoEConfig.hidden_size`` / ``MHMoEConfig.split_merge_dim``).
 """
 
 from __future__ import annotations
@@ -102,8 +112,10 @@ _INV_FP4_7_25_F32: float = struct.unpack("<f", struct.pack("<I", 0x3E0D3DCB))[0]
 _INV_E4M3_MAX_F32: float = struct.unpack("<f", struct.pack("<I", 0x3B124925))[0]
 
 _MINDIESD = None
-_MH_CONFIG_CACHE: dict[tuple, object] = {}
-_PARALLEL_CONFIG_CACHE: dict[tuple, object] = {}
+# Per-layer cache: tensor-address key -> ``mindiesd.MHMoEWeights`` bundle
+# returned by ``prepare_mhmoe_weights`` (built once, reused on every step).
+_WEIGHTS_CACHE: dict[tuple, object] = {}
+_MAX_WEIGHTS_CACHE_ENTRIES = 128
 _ACTIVE_LOGGED = False
 
 
@@ -257,14 +269,11 @@ def _load_mindiesd():
     if not callable(getattr(mindiesd, "fused_mhmoe", None)):
         raise ImportError("Installed MindIE-SD does not export fused_mhmoe; build the branch that provides mindiesd.layers.fused_mhmoe and rebuild its PTA plugin")
     for attr in (
-        "MHMoEConfig",
-        "MHMoEParallelConfig",
-        "MHMoEWeight",
-        "MHMoEQuantWeight",
-        "SharedExpertWeights",
+        "prepare_mhmoe_weights",
+        "MHMoEWeights",
     ):
         if not hasattr(mindiesd, attr):
-            raise ImportError(f"Installed MindIE-SD does not export {attr}; rebuild the module with the official-MAGI-2 API")
+            raise ImportError(f"Installed MindIE-SD does not export {attr}; this adapter requires the two-phase prepare_mhmoe_weights / fused_mhmoe interface (MindIE-SD PR #1235 head)")
     _MINDIESD = mindiesd
     return mindiesd
 
@@ -489,92 +498,132 @@ def prepare_mindie_bf16_moe_unit(
     }
 
 
-def _get_mh_config(
-    *,
-    num_heads: int,
-    head_dim: int,
-    num_experts: int,
-    top_k: int,
-    intermediate_size: int,
-    hidden_size: int,
-    score_func: str,
-    route_norm: bool,
-    route_scale: float,
-):
-    key = (
-        int(num_heads),
-        int(head_dim),
-        int(num_experts),
-        int(top_k),
-        int(intermediate_size),
-        int(hidden_size),
-        str(score_func),
-        bool(route_norm),
-        float(route_scale),
-    )
-    cfg = _MH_CONFIG_CACHE.get(key)
-    if cfg is None:
-        mindiesd = _load_mindiesd()
-        cfg = mindiesd.MHMoEConfig(
-            num_heads=int(num_heads),
-            head_dim=int(head_dim),
-            num_experts=int(num_experts),
-            top_k=int(top_k),
-            intermediate_size=int(intermediate_size),
-            score_func=str(score_func),
-            route_norm=bool(route_norm),
-            route_scale=float(route_scale),
-            hidden_size=int(hidden_size),
-        )
-        _MH_CONFIG_CACHE[key] = cfg
-    return cfg
+def _validate_ep_global_alignment(*, ep_group_key: int, ep_world_size: int, ep_rank: int) -> None:
+    """Validate the LightX2V EP group against ``dist``.
 
-
-def _get_parallel_config(*, ep_group_key: int, ep_world_size: int, ep_rank: int):
-    """Build the EP-local-view ``MHMoEParallelConfig`` (``None`` when ep_world_size == 1)."""
+    MindIE-SD's two-phase interface builds the HEAD-parallel exchange groups
+    from the *global* ``torch.distributed`` world/rank (no topology override),
+    so the EP group must cover the whole world with matching rank ids.
+    """
     if ep_world_size <= 1:
-        return None
-    key = (int(ep_group_key), int(ep_world_size), int(ep_rank))
-    cfg = _PARALLEL_CONFIG_CACHE.get(key)
-    if cfg is None:
-        from lightx2v.models.networks.magi2.kernels import _get_process_group
+        return
+    from lightx2v.models.networks.magi2.kernels import _get_process_group
 
-        group = _get_process_group(int(ep_group_key))
-        if group is None:
-            raise ValueError(f"fused_mhmoe head-parallel mode requires a registered ep_group; got ep_group_key={ep_group_key}")
-        import torch.distributed as dist
+    group = _get_process_group(int(ep_group_key))
+    if group is None:
+        raise ValueError(f"fused_mhmoe head-parallel mode requires a registered ep_group; got ep_group_key={ep_group_key}")
+    import torch.distributed as dist
 
-        if dist.get_world_size(group) != ep_world_size or dist.get_rank(group) != ep_rank:
-            raise ValueError(f"ep_group geometry mismatch: group has world_size={dist.get_world_size(group)}, rank={dist.get_rank(group)}; expected world_size={ep_world_size}, rank={ep_rank}")
-        mindiesd = _load_mindiesd()
-        # EP-local view: world_size == head_group == ep_size -> position_size == 1, one exchange
-        # group covering all ranks; each rank owns heads [ep_rank*local_heads, (ep_rank+1)*local_heads)
-        # matching the EP head-row slice of the packed routed weights.
-        cfg = mindiesd.MHMoEParallelConfig(
-            head_group=int(ep_world_size),
-            exchange_group=group,
-            world_size=int(ep_world_size),
-            rank=int(ep_rank),
+    if not dist.is_initialized():
+        raise RuntimeError("fused_mhmoe head-parallel mode requires an initialized torch.distributed group")
+    if dist.get_world_size(group) != ep_world_size or dist.get_rank(group) != ep_rank:
+        raise ValueError(f"ep_group geometry mismatch: group has world_size={dist.get_world_size(group)}, rank={dist.get_rank(group)}; expected world_size={ep_world_size}, rank={ep_rank}")
+    if dist.get_world_size() != ep_world_size or dist.get_rank() != ep_rank:
+        raise ValueError(
+            "MindIE-SD two-phase fused_mhmoe requires the EP group to cover the whole distributed world "
+            f"(global world_size={dist.get_world_size()}, rank={dist.get_rank()}); "
+            f"got ep_world_size={ep_world_size}, ep_rank={ep_rank}"
         )
-        _PARALLEL_CONFIG_CACHE[key] = cfg
-    return cfg
-
-
-def _check_tensor(name: str, tensor: torch.Tensor, *, device: torch.device, dtype: torch.dtype | None = None) -> torch.Tensor:
-    if not isinstance(tensor, torch.Tensor):
-        raise TypeError(f"{name} must be a torch.Tensor, got {type(tensor).__name__}")
-    if dtype is not None and tensor.dtype != dtype:
-        raise ValueError(f"{name} must be {dtype}, got {tensor.dtype}")
-    if tensor.device != device:
-        raise ValueError(f"{name} is on {tensor.device}, expected {device}")
-    if not tensor.is_contiguous():
-        raise ValueError(f"{name} must be contiguous")
-    return tensor
 
 
 def _check_shape(name: str, tensor: torch.Tensor, expected: tuple[int, ...]) -> None:
     if tuple(tensor.shape) != expected:
         raise ValueError(f"{name} shape must be {expected}, got {tuple(tensor.shape)}")
+
+
+def _tensor_key(tensor: torch.Tensor | None) -> tuple | None:
+    if tensor is None:
+        return None
+    return (int(tensor.data_ptr()), tuple(tensor.shape), str(tensor.dtype), str(tensor.device))
+
+
+def _prepare_weights(
+    *,
+    mindiesd,
+    split_weight: torch.Tensor,
+    merge_weight: torch.Tensor,
+    router_weight: torch.Tensor,
+    expert_bias: torch.Tensor,
+    w_gate: torch.Tensor,
+    w_up: torch.Tensor,
+    w_down: torch.Tensor,
+    w_gate_scale: torch.Tensor | None,
+    w_up_scale: torch.Tensor | None,
+    w_down_scale: torch.Tensor | None,
+    w_shared_fc1: torch.Tensor,
+    w_shared_fc2: torch.Tensor,
+    w_shared_fc1_scale: torch.Tensor | None,
+    w_shared_fc2_scale: torch.Tensor | None,
+    num_experts: int,
+    top_k: int,
+    route_scale: float,
+    route_norm: bool,
+    score_func: str,
+    ep_world_size: int,
+    moe_precision: str,
+    layer_idx: int,
+):
+    """Build the per-layer ``MHMoEWeights`` bundle with ``prepare_mhmoe_weights`` once.
+
+    The packed shared/modality stack ``[1 + num_modality, ...]`` is split into
+    ``shared_expert`` (slot 0) and ``modality_expert`` (slots 1..3).  Both are
+    adjacent slices of the same storage, so MindIE-SD's merge is zero-copy.
+    """
+    quantized = moe_precision == QUANT_PRECISION_MIXED
+    shared_count = int(w_shared_fc1.shape[0])
+    expected_shared_count = 1 + 3
+    if shared_count != expected_shared_count:
+        raise ValueError(f"w_shared_fc1 must stack 1 shared + 3 modality experts [{expected_shared_count}, 2*I, hidden], got shape {tuple(w_shared_fc1.shape)}")
+    if int(w_shared_fc2.shape[0]) != shared_count:
+        raise ValueError(f"w_shared_fc2 must stack {shared_count} experts, got shape {tuple(w_shared_fc2.shape)}")
+    if quantized:
+        for name, tensor in (
+            ("w_gate_scale", w_gate_scale),
+            ("w_up_scale", w_up_scale),
+            ("w_down_scale", w_down_scale),
+            ("w_shared_fc1_scale", w_shared_fc1_scale),
+            ("w_shared_fc2_scale", w_shared_fc2_scale),
+        ):
+            if tensor is None:
+                raise ValueError(f"{name} is required for moe_precision={moe_precision!r}")
+        gate_arg = (w_gate, w_gate_scale)
+        up_arg = (w_up, w_up_scale)
+        down_arg = (w_down, w_down_scale)
+        shared_expert = (
+            w_shared_fc1[0:1],
+            w_shared_fc2[0:1],
+            w_shared_fc1_scale[0:1],
+            w_shared_fc2_scale[0:1],
+        )
+        modality_expert = (
+            w_shared_fc1[1:expected_shared_count],
+            w_shared_fc2[1:expected_shared_count],
+            w_shared_fc1_scale[1:expected_shared_count],
+            w_shared_fc2_scale[1:expected_shared_count],
+        )
+    else:
+        gate_arg = w_gate
+        up_arg = w_up
+        down_arg = w_down
+        shared_expert = (w_shared_fc1[0:1], w_shared_fc2[0:1])
+        modality_expert = (w_shared_fc1[1:expected_shared_count], w_shared_fc2[1:expected_shared_count])
+    return mindiesd.prepare_mhmoe_weights(
+        split_weight=split_weight,
+        merge_weight=merge_weight,
+        router_weight=router_weight,
+        expert_bias=expert_bias,
+        gate_weight=gate_arg,
+        up_weight=up_arg,
+        down_weight=down_arg,
+        top_k=int(top_k),
+        shared_expert=shared_expert,
+        modality_expert=modality_expert,
+        head_parallel_size=int(ep_world_size),
+        num_experts=int(num_experts),
+        score_func=str(score_func),
+        route_norm=bool(route_norm),
+        route_scale=float(route_scale),
+    )
 
 
 def fused_mhmoe_forward(
@@ -610,17 +659,18 @@ def fused_mhmoe_forward(
     layer_idx: int = -1,
     moe_precision: str = QUANT_PRECISION_MIXED,
 ) -> torch.Tensor:
-    """Call MindIE-SD ``fused_mhmoe`` with LightX2V-held weights.
+    """Run one MoE block through MindIE-SD's two-phase ``fused_mhmoe`` API.
 
-    ``moe_precision="mixed"`` consumes the packed MXFP4/MXFP8 uint8 tensors and
-    E8M0 scales produced by :func:`quantize_mindie_moe_unit`.
-    ``moe_precision="w8a8"`` consumes all-MXFP8 uint8 tensors and E8M0 scales
-    produced by :func:`quantize_mindie_w8a8_moe_unit` (routed packing
-    ``mxfp8_e4m3fn`` -> MindIE ``local_moe_ffn_w8a8`` d512).
-    ``moe_precision="bf16"`` consumes BF16 tensors laid out by
-    :func:`prepare_mindie_bf16_moe_unit` and the BF16 shared expert pair.
+    The per-layer ``MHMoEWeights`` bundle is built once by
+    ``prepare_mhmoe_weights`` and cached in :data:`_WEIGHTS_CACHE`; every
+    forward then only calls ``fused_mhmoe(hidden_states, weights,
+    modality_group_sizes=...)``.
     """
-    if moe_precision not in VALID_MOE_PRECISIONS:
+    if moe_precision == QUANT_PRECISION_W8A8:
+        raise ValueError(
+            "moe_precision='w8a8' is not supported by MindIE-SD's two-phase fused_mhmoe interface (PR #1235 only accepts MXFP4 routed weights for moe_precision='mixed' or BF16 for 'bf16')"
+        )
+    if moe_precision not in (QUANT_PRECISION_MIXED, QUANT_PRECISION_BF16):
         raise ValueError(f"moe_precision must be one of {VALID_MOE_PRECISIONS}, got {moe_precision!r}")
     mindiesd = _load_mindiesd()
     if not isinstance(hidden_states, torch.Tensor) or hidden_states.ndim != 2:
@@ -632,15 +682,6 @@ def fused_mhmoe_forward(
     _check_shape("hidden_states", hidden_states, (tokens, int(hidden_size)))
     hidden_states = hidden_states.contiguous()
 
-    split_dim = int(num_heads) * int(head_dim)
-    if tokens <= 0:
-        return torch.zeros((tokens, int(hidden_size)), dtype=hidden_states.dtype, device=device)
-
-    split_weight = _check_tensor("split_weight", split_weight, device=device, dtype=torch.bfloat16)
-    merge_weight = _check_tensor("merge_weight", merge_weight, device=device, dtype=torch.bfloat16)
-    _check_shape("split_weight", split_weight, (split_dim, int(hidden_size)))
-    _check_shape("merge_weight", merge_weight, (int(hidden_size), split_dim))
-
     if len(modality_group_sizes) != 3:
         raise ValueError(f"modality_group_sizes must have 3 entries (video, audio, text), got {modality_group_sizes!r}")
     groups = tuple(int(modality_group_sizes[i]) for i in range(3))
@@ -648,154 +689,87 @@ def fused_mhmoe_forward(
         raise ValueError(f"modality_group_sizes={groups} must be non-negative and sum to token count {tokens}")
 
     ep_world_size = int(ep_world_size)
-    head_parallel = ep_world_size > 1
-    if head_parallel and int(num_heads) % ep_world_size:
+    if ep_world_size < 1:
+        raise ValueError(f"ep_world_size must be >= 1, got {ep_world_size}")
+    if int(num_heads) % ep_world_size:
         raise ValueError(f"num_heads ({num_heads}) must be divisible by ep_size ({ep_world_size})")
-    local_heads = int(num_heads) // ep_world_size if head_parallel else int(num_heads)
-    rows = local_heads * int(num_experts)
-
     if int(head_dim) % MX_GROUP_SIZE or int(intermediate_size) % MX_GROUP_SIZE:
         raise ValueError(f"MX group-32 dimensions required, got head_dim={head_dim}, intermediate_size={intermediate_size}")
-    if int(hidden_size) % MX_GROUP_SIZE or (2 * int(intermediate_size)) % MX_GROUP_SIZE:
-        raise ValueError(f"MX group-32 dimensions required, got hidden_size={hidden_size}, intermediate_size={intermediate_size}")
+    if int(hidden_size) % MX_GROUP_SIZE:
+        raise ValueError(f"hidden_size must be a multiple of {MX_GROUP_SIZE}, got {hidden_size}")
+    _validate_ep_global_alignment(ep_group_key=int(ep_group_key), ep_world_size=ep_world_size, ep_rank=int(ep_rank))
 
-    shared_count = 1 + 3
-    is_quantized = moe_precision in (QUANT_PRECISION_MIXED, QUANT_PRECISION_W8A8)
-    if is_quantized:
-        for name, tensor, scale in (
-            ("w_gate", w_gate, w_gate_scale),
-            ("w_up", w_up, w_up_scale),
-            ("w_down", w_down, w_down_scale),
-            ("w_shared_fc1", w_shared_fc1, w_shared_fc1_scale),
-            ("w_shared_fc2", w_shared_fc2, w_shared_fc2_scale),
-        ):
-            _check_tensor(name, tensor, device=device, dtype=torch.uint8)
-            if scale is None:
-                raise ValueError(f"{name}_scale is required for moe_precision={moe_precision!r}")
-            _check_tensor(f"{name}_scale", scale, device=device, dtype=torch.uint8)
-        # MXFP4 packs two 4-bit values per byte along the inner K axis; MXFP8
-        # (all-W8A8) keeps the full inner K width.
-        inner_div = 1 if moe_precision == QUANT_PRECISION_W8A8 else 2
-        for name, tensor, expected in (
-            ("w_gate", w_gate, (rows, int(intermediate_size), int(head_dim) // inner_div)),
-            ("w_gate_scale", w_gate_scale, (rows, int(intermediate_size), int(head_dim) // 32)),
-            ("w_up", w_up, (rows, int(intermediate_size), int(head_dim) // inner_div)),
-            ("w_up_scale", w_up_scale, (rows, int(intermediate_size), int(head_dim) // 32)),
-            ("w_down", w_down, (rows, int(head_dim), int(intermediate_size) // inner_div)),
-            ("w_down_scale", w_down_scale, (rows, int(head_dim), int(intermediate_size) // 32)),
-            ("w_shared_fc1", w_shared_fc1, (shared_count, 2 * int(intermediate_size), int(hidden_size))),
-            ("w_shared_fc1_scale", w_shared_fc1_scale, (shared_count, 2 * int(intermediate_size), int(hidden_size) // 32)),
-            ("w_shared_fc2", w_shared_fc2, (shared_count, int(hidden_size), int(intermediate_size))),
-            ("w_shared_fc2_scale", w_shared_fc2_scale, (shared_count, int(hidden_size), int(intermediate_size) // 32)),
-        ):
-            _check_shape(name, tensor, expected)
-    else:
-        for name, tensor, expected in (
-            ("w_gate", w_gate, (rows, int(head_dim), int(intermediate_size))),
-            ("w_up", w_up, (rows, int(head_dim), int(intermediate_size))),
-            ("w_down", w_down, (rows, int(intermediate_size), int(head_dim))),
-            ("w_shared_fc1", w_shared_fc1, (shared_count, 2 * int(intermediate_size), int(hidden_size))),
-            ("w_shared_fc2", w_shared_fc2, (shared_count, int(hidden_size), int(intermediate_size))),
-        ):
-            _check_tensor(name, tensor, device=device, dtype=torch.bfloat16)
-            _check_shape(name, tensor, expected)
-        if any(scale is not None for scale in (w_gate_scale, w_up_scale, w_down_scale, w_shared_fc1_scale, w_shared_fc2_scale)):
-            raise ValueError("scales must be None for moe_precision='bf16'")
-
-    router_weight = _check_tensor("router_weight", router_weight, device=device)
-    expert_bias = _check_tensor("expert_bias", expert_bias, device=device)
-    _check_shape("router_weight", router_weight, (rows, int(head_dim)))
-    _check_shape("expert_bias", expert_bias, (rows,))
-    if router_weight.dtype not in (torch.float32, torch.bfloat16, torch.float16):
-        raise ValueError(f"router_weight dtype must be fp32/bf16/fp16, got {router_weight.dtype}")
-    if expert_bias.dtype not in (torch.float32, torch.bfloat16, torch.float16):
-        raise ValueError(f"expert_bias dtype must be fp32/bf16/fp16, got {expert_bias.dtype}")
-
-    mh_config = _get_mh_config(
-        num_heads=num_heads,
-        head_dim=head_dim,
-        num_experts=num_experts,
-        top_k=top_k,
-        intermediate_size=intermediate_size,
-        hidden_size=hidden_size,
-        score_func=score_func,
-        route_norm=route_norm,
-        route_scale=route_scale,
+    cache_key = (
+        int(layer_idx),
+        moe_precision,
+        ep_world_size,
+        int(ep_rank),
+        str(device),
+        _tensor_key(split_weight),
+        _tensor_key(merge_weight),
+        _tensor_key(router_weight),
+        _tensor_key(expert_bias),
+        _tensor_key(w_gate),
+        _tensor_key(w_up),
+        _tensor_key(w_down),
+        _tensor_key(w_gate_scale),
+        _tensor_key(w_up_scale),
+        _tensor_key(w_down_scale),
+        _tensor_key(w_shared_fc1),
+        _tensor_key(w_shared_fc2),
+        _tensor_key(w_shared_fc1_scale),
+        _tensor_key(w_shared_fc2_scale),
     )
-    parallel_config = _get_parallel_config(
-        ep_group_key=int(ep_group_key),
-        ep_world_size=ep_world_size,
-        ep_rank=int(ep_rank),
-    )
-    layer_id = int(layer_idx) if int(layer_idx) >= 0 else None
-    if parallel_config is not None:
-        if parallel_config.group_id != int(ep_rank):
-            raise ValueError(f"fused_mhmoe head group mismatch: group_id={parallel_config.group_id} vs ep_rank={ep_rank}")
-        head_range = (parallel_config.group_id * local_heads, (parallel_config.group_id + 1) * local_heads)
-    else:
-        head_range = (0, local_heads)
-
-    weight_cls = mindiesd.MHMoEWeight
-    if is_quantized:
-        packing = "mxfp8_e4m3fn" if moe_precision == QUANT_PRECISION_W8A8 else "mxfp4_e2m1"
-        ref_cls = mindiesd.MHMoEQuantWeight
-        ref_kwargs = {
-            "expert_range": (0, rows),
-            "head_range": head_range,
-            "layer_id": layer_id,
-            "packing": packing,
-        }
-        gate_ref = ref_cls(weight=w_gate, scale=w_gate_scale, **ref_kwargs)
-        up_ref = ref_cls(weight=w_up, scale=w_up_scale, **ref_kwargs)
-        down_ref = ref_cls(weight=w_down, scale=w_down_scale, **ref_kwargs)
-        shared_spec = mindiesd.SharedExpertWeights(
-            w_fc1=w_shared_fc1,
-            w_fc2=w_shared_fc2,
-            w_fc1_scale=w_shared_fc1_scale,
-            w_fc2_scale=w_shared_fc2_scale,
-            modality_group_sizes=groups,
+    weights = _WEIGHTS_CACHE.get(cache_key)
+    if weights is None:
+        weights = _prepare_weights(
+            mindiesd=mindiesd,
+            split_weight=split_weight,
+            merge_weight=merge_weight,
+            router_weight=router_weight,
+            expert_bias=expert_bias,
+            w_gate=w_gate,
+            w_up=w_up,
+            w_down=w_down,
+            w_gate_scale=w_gate_scale,
+            w_up_scale=w_up_scale,
+            w_down_scale=w_down_scale,
+            w_shared_fc1=w_shared_fc1,
+            w_shared_fc2=w_shared_fc2,
+            w_shared_fc1_scale=w_shared_fc1_scale,
+            w_shared_fc2_scale=w_shared_fc2_scale,
+            num_experts=num_experts,
+            top_k=top_k,
+            route_scale=route_scale,
+            route_norm=route_norm,
+            score_func=score_func,
+            ep_world_size=ep_world_size,
+            moe_precision=moe_precision,
+            layer_idx=layer_idx,
         )
-    else:
-        ref_kwargs = {"expert_range": (0, rows), "head_range": head_range, "layer_id": layer_id}
-        gate_ref = weight_cls(tensor=w_gate, **ref_kwargs)
-        up_ref = weight_cls(tensor=w_up, **ref_kwargs)
-        down_ref = weight_cls(tensor=w_down, **ref_kwargs)
-        shared_spec = mindiesd.SharedExpertWeights(
-            w_fc1=w_shared_fc1,
-            w_fc2=w_shared_fc2,
-            modality_group_sizes=groups,
-        )
+        if len(_WEIGHTS_CACHE) >= _MAX_WEIGHTS_CACHE_ENTRIES:
+            _WEIGHTS_CACHE.clear()
+        _WEIGHTS_CACHE[cache_key] = weights
 
-    out = mindiesd.fused_mhmoe(
-        hidden_states,
-        mh_config=mh_config,
-        split_weight=weight_cls(tensor=split_weight),
-        split_bias=None,
-        merge_weight=weight_cls(tensor=merge_weight),
-        merge_bias=None,
-        router_weight=router_weight,
-        expert_bias=expert_bias,
-        gate_weight=gate_ref,
-        up_weight=up_ref,
-        down_weight=down_ref,
-        shared_expert=shared_spec,
-        parallel_config=parallel_config,
-        token_state=None,
-    )
+    if tokens <= 0:
+        return torch.zeros((tokens, int(hidden_size)), dtype=hidden_states.dtype, device=device)
+
+    out = mindiesd.fused_mhmoe(hidden_states, weights, modality_group_sizes=groups)
 
     global _ACTIVE_LOGGED
     if not _ACTIVE_LOGGED:
         import logging
 
+        local_heads = int(num_heads) // ep_world_size if ep_world_size > 1 else int(num_heads)
         logging.getLogger(__name__).info(
-            "[magi2] mindie fused_mhmoe active: precision=%s layer=%s tokens=%d local_heads=%d experts=%d top_k=%d head_parallel=%s modality_groups=%s",
+            "[magi2] mindie fused_mhmoe active (two-phase, prepare cached): precision=%s layer=%s tokens=%d local_heads=%d experts=%d top_k=%d head_parallel=%s modality_groups=%s",
             moe_precision,
             layer_idx,
             tokens,
             local_heads,
             num_experts,
             top_k,
-            head_parallel,
+            ep_world_size > 1,
             groups,
         )
         _ACTIVE_LOGGED = True
@@ -805,9 +779,8 @@ def fused_mhmoe_forward(
 
 
 def clear_mindie_caches() -> None:
-    """Drop cached configs (used by tests when process groups are rebuilt)."""
-    _MH_CONFIG_CACHE.clear()
-    _PARALLEL_CONFIG_CACHE.clear()
+    """Drop cached per-layer weight bundles (used by tests / after weight reloads)."""
+    _WEIGHTS_CACHE.clear()
 
 
 __all__ = [

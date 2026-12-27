@@ -335,6 +335,8 @@ class Magi2BaseModel(BaseTransformerModel):
             pin_expert_down_blocks=self.config.get("pin_expert_down_blocks", 0),
             max_workers=int(self.config.get("load_workers", 8)),
             moe_backend=self.config.get("magi2_moe_backend", "native"),
+            moe_offline_dir=self.config.get("magi2_moe_quant_ckpt"),
+            attn_offline_dir=self.config.get("magi2_attn_quant_ckpt"),
         ):
             if uname == "pre_adapter":
                 self.pre_weight.load(unit_dict)

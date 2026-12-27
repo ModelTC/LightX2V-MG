@@ -179,8 +179,8 @@ class Magi2ModalityLinearWeights(WeightModule):
         if stacked.shape[0] != expected_rows:
             raise ValueError(f"{self.weight_name}: expected {expected_rows} stacked rows for {self.num_modality} modalities, got {tuple(stacked.shape)}")
         scales = weight_dict.pop(self.weight_name + "_scale", None)
-        if scales is not None and scales.shape != (expected_rows, 1):
-            raise ValueError(f"{self.weight_name}: expected {expected_rows} per-channel scales, got {tuple(scales.shape)}")
+        if scales is not None and (scales.dim() == 0 or scales.shape[0] != expected_rows):
+            raise ValueError(f"{self.weight_name}: expected {expected_rows} stacked scale rows, got {tuple(scales.shape)}")
         for m, chunk in enumerate(stacked.chunk(self.num_modality, dim=0)):
             key = modality_weight_name(self.weight_name, m)
             weight_dict[key] = chunk.contiguous()

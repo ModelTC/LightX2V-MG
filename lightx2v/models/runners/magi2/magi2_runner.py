@@ -17,6 +17,7 @@ from loguru import logger
 from lightx2v.common.request import get_input_value
 from lightx2v.models.audio_encoders.hf.magi2 import Magi2EarVAE, load_magi2_ear_vae
 from lightx2v.models.input_encoders.hf.magi2 import Magi2JointQwen35Encoder
+from lightx2v.models.networks.magi2._stage_timer import flush_stage_timers
 from lightx2v.models.networks.magi2.infer.feature_caching.taylor_cache import Magi2TaylorCache
 from lightx2v.models.networks.magi2.kernels import clear_magi2_runtime_caches
 from lightx2v.models.networks.magi2.magi2_packing import (
@@ -340,6 +341,13 @@ class Magi2Runner(Magi2BaseRunner):
                                 audio_t=audio_t,
                             )
                             cache.record(step_idx, pred_v, pred_a)
+                    flush_stage_timers(step_idx)
+                    try:
+                        from mindiesd.layers.mhmoe.stage_timer import flush_moe_stages
+
+                        flush_moe_stages(step_idx)
+                    except Exception:
+                        pass
 
                     with ProfilingContext4DebugL1("step_post"):
                         self.scheduler.step(step_idx, pred_v, pred_a)
