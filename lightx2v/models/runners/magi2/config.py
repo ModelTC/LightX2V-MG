@@ -46,6 +46,11 @@ def _normalize_quant_scheme(scheme: str | None) -> str | None:
 
 
 def load_config(deployment_config: dict) -> dict:
+    if "model_variant" in deployment_config:
+        from .module_config import load_config as load_module_config
+
+        return load_module_config(deployment_config)
+
     import torch.distributed as dist
 
     from lightx2v.models.networks.magi2.checkpoint_io import resolve_magi2_arch_config

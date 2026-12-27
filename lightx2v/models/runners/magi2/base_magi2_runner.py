@@ -11,7 +11,6 @@ import torch
 import torch.distributed as dist
 from loguru import logger
 
-from lightx2v.models.networks.magi2.kernels import clear_magi2_runtime_caches
 from lightx2v.models.runners.base_runner import BaseRunner
 from lightx2v.server.metrics import monitor_cli
 from lightx2v.utils.envs import GET_DTYPE, GET_RECORDER_MODE
@@ -228,6 +227,8 @@ class Magi2BaseRunner(BaseRunner):
 
     def clear_warmup_state(self) -> None:
         """Clear request-scoped caches and scheduler state while preserving warm CUDA allocator blocks."""
+        from lightx2v.models.networks.magi2.kernels import clear_magi2_runtime_caches
+
         clear_magi2_runtime_caches()
         if self.scheduler is not None:
             self.scheduler.clear()
@@ -256,6 +257,8 @@ class Magi2BaseRunner(BaseRunner):
 
     def end_run(self) -> None:
         # Also release request-scoped communication state if denoising was cancelled.
+        from lightx2v.models.networks.magi2.kernels import clear_magi2_runtime_caches
+
         clear_magi2_runtime_caches()
         if self.scheduler is not None:
             self.scheduler.clear()

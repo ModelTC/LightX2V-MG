@@ -38,6 +38,13 @@ def _require_path(path: str, label: str) -> str:
 
 
 def load_config(deployment_config: dict) -> dict:
+    if "model_variant" in deployment_config:
+        from .module_config import load_config as load_module_config
+
+        if deployment_config["model_variant"] != "preview":
+            raise ValueError("magi2-preview requires model_variant=preview")
+        return load_module_config(deployment_config)
+
     import torch.distributed as dist
 
     from lightx2v.models.networks.magi2.checkpoint_io import load_magi2_resized_meta, resolve_preview_arch_config

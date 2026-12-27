@@ -42,7 +42,6 @@ from lightx2v.models.video_encoders.hf.magi2 import Magi2WanImageVAE, load_magi2
 from lightx2v.server.metrics import monitor_cli
 from lightx2v.utils.envs import DTYPE_MAP, GET_RECORDER_MODE
 from lightx2v.utils.profiler import ProfilingContext4DebugL1, ProfilingContext4DebugL2
-from lightx2v.utils.registry_factory import RUNNER_REGISTER
 from lightx2v.utils.request_defaults import get_input_value
 
 
@@ -63,7 +62,6 @@ def _resolve_prompt(input_info) -> str:
     return input_info.prompt
 
 
-@RUNNER_REGISTER("magi2")
 class Magi2Runner(Magi2BaseRunner):
     """High-performance single-stage runner for official sand-ai/MAGI-2 (T2AV / I2AV / Multimodal References)."""
 

@@ -32,7 +32,6 @@ from lightx2v.models.video_encoders.hf.magi2 import Magi2WanImageVAE, load_magi2
 from lightx2v.server.metrics import monitor_cli
 from lightx2v.utils.envs import GET_RECORDER_MODE
 from lightx2v.utils.profiler import ProfilingContext4DebugL1, ProfilingContext4DebugL2
-from lightx2v.utils.registry_factory import RUNNER_REGISTER
 from lightx2v.utils.request_defaults import get_input_value
 
 _MAGI2_BASE_FRAMES = round(MAGI2_CLIP_SECONDS * MAGI2_REFINER_FPS)
@@ -50,7 +49,6 @@ def _load_pil_images(image_path) -> list[Image.Image]:
     return [item.convert("RGB") if isinstance(item, Image.Image) else Image.open(item).convert("RGB") for item in items]
 
 
-@RUNNER_REGISTER("magi2-preview")
 class Magi2PreviewRunner(Magi2BaseRunner):
     """Runner for legacy sand-ai/MAGI-2-preview (two-stage Preview + Refiner T2AV / TI2V)."""
 
