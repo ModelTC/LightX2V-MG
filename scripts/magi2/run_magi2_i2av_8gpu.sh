@@ -16,4 +16,5 @@ torchrun --nproc_per_node=8 -m lightx2v.infer \
   --seconds 10.0 \
   --aspect_ratio 16:9 \
   --seed 42 \
-  --save_result_path "$lightx2v_path/save_results/output_magi2_i2av_8gpu.mp4"
+  --save_result_path "$lightx2v_path/save_results/output_magi2_i2av_8gpu.mp4" \
+  "$@"

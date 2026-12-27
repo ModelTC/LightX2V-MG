@@ -1,5 +1,5 @@
 {
-  "model_variant": "preview",
+  "moe_backend": "grouped",
   "stage_offload": true,
   "magi2_resident_budget_gb": 24.0,
   "text_encoder_cpu_offload": true,
@@ -9,10 +9,11 @@
   "feature_caching": "NoCaching",
   "use_compile": false,
   "warmup": false,
-  "ep_size": 4,
   "parallel": {
     "cfg_p_size": 2,
     "seq_p_size": 4,
+    "ep_size": 4,
+    "overlap_ep": true,
     "seq_p_attn_type": "ulysses"
   },
   "request_defaults": {

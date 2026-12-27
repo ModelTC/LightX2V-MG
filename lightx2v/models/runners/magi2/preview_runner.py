@@ -30,6 +30,7 @@ from lightx2v.server.metrics import monitor_cli
 from lightx2v.utils.envs import GET_RECORDER_MODE
 from lightx2v.utils.parallel import sync_rank_errors
 from lightx2v.utils.profiler import ProfilingContext4DebugL1, ProfilingContext4DebugL2
+from lightx2v.utils.registry_factory import RUNNER_REGISTER
 from lightx2v.utils.request_defaults import get_input_value
 
 _MAGI2_BASE_FRAMES = round(MAGI2_CLIP_SECONDS * MAGI2_REFINER_FPS)
@@ -47,8 +48,16 @@ def _load_pil_images(image_path) -> list[Image.Image]:
     return [item.convert("RGB") if isinstance(item, Image.Image) else Image.open(item).convert("RGB") for item in items]
 
 
-class Magi2PreviewBaseRunner(Magi2BaseRunner):
-    """Shared media encoders, packed inputs and scheduler for the two Preview backends."""
+@RUNNER_REGISTER("magi2-preview")
+class Magi2PreviewRunner(Magi2BaseRunner):
+    """Two-stage Preview and optional Refiner generation."""
+
+    _WARMUP_SHAPES = (([512, 896], [1088, 1920]),)
+    _WARMUP_STEP_COUNT = 1
+    _WARMUP_PROMPTS = (
+        "A sunlit beach at sunset.",
+        "A red classic car drives smoothly down a winding misty mountain highway surrounded by tall emerald pine trees under soft morning sunlight.",
+    )
 
     def __init__(self, config: dict) -> None:
         super().__init__(config)
@@ -161,15 +170,6 @@ class Magi2PreviewBaseRunner(Magi2BaseRunner):
                     mod.close()
         super().close()
 
-
-class Magi2PreviewRunner(Magi2PreviewBaseRunner):
-    _WARMUP_SHAPES = (([512, 896], [1088, 1920]),)
-    _WARMUP_STEP_COUNT = 1
-    _WARMUP_PROMPTS = (
-        "A sunlit beach at sunset.",
-        "A red classic car drives smoothly down a winding misty mountain highway surrounded by tall emerald pine trees under soft morning sunlight.",
-    )
-
     @ProfilingContext4DebugL2("Load models")
     def load_model(self) -> None:
         from lightx2v.models.networks.magi2.preview_model import Magi2PreviewModel
@@ -194,131 +194,81 @@ class Magi2PreviewRunner(Magi2PreviewBaseRunner):
 
         self._load_codecs()
 
+    def _gather_cfg(self, pred: torch.Tensor):
+        pair = pred.new_empty((2, *pred.shape))
+        dist.all_gather_into_tensor(pair, pred.contiguous(), group=self.cfg_group)
+        return pair.unbind(0)
+
     def _denoise_stage(
         self,
-        *,
         model,
-        steps: int,
-        video_scale: float,
-        audio_scale: float,
-        skimmed_scale: float | None,
-        layout_cond,
-        coords_cond: torch.Tensor,
-        prompt_embeds: torch.Tensor,
-        layout_uncond,
-        coords_uncond: torch.Tensor | None,
-        neg_embeds: torch.Tensor | None,
-        ref_patches: torch.Tensor | None,
-        ref_special: torch.Tensor | None,
-        stage_name: str | None = None,
-    ) -> None:
-        assert self.scheduler is not None
-        assert self.scheduler.timesteps is not None
-        use_guidance = neg_embeds is not None and (video_scale > 1.0 or audio_scale > 1.0)
-        extra_ref = {"ref_patches": ref_patches, "ref_special": ref_special} if ref_patches is not None else {}
+        prompt_embeds,
+        neg_embeds,
+        *,
+        video_scale,
+        audio_scale=1.0,
+        skimmed_scale=None,
+        ref_patches=None,
+        ref_special=None,
+        ref_latent_hw=(),
+        ref_patch_counts=(),
+        stage_name="Preview",
+    ):
+        scheduler = self.scheduler
+        audio_tokens = scheduler.audio_latents.shape[0] if scheduler.audio_latents is not None else 0
+        use_guidance = neg_embeds is not None and (video_scale > 1.0 or (audio_tokens > 0 and audio_scale > 1.0))
+        parallel_cfg = use_guidance and self.cfg_group is not None
+        branches = (prompt_embeds, neg_embeds) if use_guidance else (prompt_embeds,)
+        if parallel_cfg:
+            branches = (branches[self.cfg_rank],)
+
+        inputs = []
+        for embeds in branches:
+            layout, coords = self._build_packed_inputs(
+                video_thw=scheduler.active_grid,
+                audio_tokens=audio_tokens,
+                text_tokens=embeds.shape[0],
+                ref_latent_hw=ref_latent_hw,
+                ref_patch_counts=ref_patch_counts,
+            )
+            inputs.append((embeds, layout, coords))
+
+        def predict(branch, step_t):
+            embeds, layout, coords = branch
+            timestep = build_timesteps(layout=layout, video_t=step_t, audio_t=step_t) if model is self.preview_model else None
+            return model(
+                video_latents=scheduler.video_latents,
+                audio_latents=scheduler.audio_latents,
+                text_embeds=embeds,
+                layout=layout,
+                coords=coords,
+                timestep=timestep,
+                ref_patches=ref_patches,
+                ref_special=ref_special,
+            )
 
         with ProfilingContext4DebugL2("Run DiT"):
-            for step_idx in range(steps):
+            for step_idx, step_t in enumerate(scheduler.timesteps):
+                self.check_stop()
+                logger.info(f"==> {stage_name} step_index: {step_idx + 1} / {len(scheduler.timesteps)}")
                 with ProfilingContext4DebugL1(
                     "Run Dit every step",
                     recorder_mode=GET_RECORDER_MODE(),
                     metrics_func=monitor_cli.lightx2v_run_per_step_dit_duration,
-                    metrics_labels=[step_idx + 1, steps],
+                    metrics_labels=[step_idx + 1, len(scheduler.timesteps)],
                 ):
-                    self.check_stop()
-                    if stage_name:
-                        logger.info(f"==> {stage_name} step_index: {step_idx + 1} / {steps}")
-                    else:
-                        logger.info(f"==> step_index: {step_idx + 1} / {steps}")
-
-                    with ProfilingContext4DebugL1("step_pre"):
-                        step_t = self.scheduler.timesteps[step_idx].to(self.device)
-                        video = self.scheduler.video_latents
-                        audio = self.scheduler.audio_latents
-                        assert video is not None
-
-                    with ProfilingContext4DebugL1("🚀 infer_main"):
-                        if not use_guidance:
-                            t_cond = build_timesteps(layout=layout_cond, video_t=step_t, audio_t=step_t)
-                            pred_v, pred_a = model(
-                                video_latents=video,
-                                audio_latents=audio,
-                                text_embeds=prompt_embeds,
-                                layout=layout_cond,
-                                coords=coords_cond,
-                                timestep=t_cond,
-                                **extra_ref,
-                            )
-                        elif self.cfg_group is not None and self.cfg_p_size == 2:
-                            assert layout_uncond is not None and coords_uncond is not None and neg_embeds is not None
-                            if self.cfg_rank == 0:
-                                t_local = build_timesteps(layout=layout_cond, video_t=step_t, audio_t=step_t)
-                                local_v, local_a = model(
-                                    video_latents=video,
-                                    audio_latents=audio,
-                                    text_embeds=prompt_embeds,
-                                    layout=layout_cond,
-                                    coords=coords_cond,
-                                    timestep=t_local,
-                                    **extra_ref,
-                                )
-                            else:
-                                t_local = build_timesteps(layout=layout_uncond, video_t=step_t, audio_t=step_t)
-                                local_v, local_a = model(
-                                    video_latents=video,
-                                    audio_latents=audio,
-                                    text_embeds=neg_embeds,
-                                    layout=layout_uncond,
-                                    coords=coords_uncond,
-                                    timestep=t_local,
-                                    **extra_ref,
-                                )
-                            v_pair = torch.empty((2, *local_v.shape), dtype=local_v.dtype, device=local_v.device)
-                            dist.all_gather_into_tensor(v_pair, local_v.contiguous(), group=self.cfg_group)
-                            cond_v, uncond_v = v_pair[0], v_pair[1]
-                            if local_a is not None:
-                                a_pair = torch.empty((2, *local_a.shape), dtype=local_a.dtype, device=local_a.device)
-                                dist.all_gather_into_tensor(a_pair, local_a.contiguous(), group=self.cfg_group)
-                                cond_a, uncond_a = a_pair[0], a_pair[1]
-                            else:
-                                cond_a, uncond_a = None, None
-                            pred_v = apply_guidance(latent=video, cond=cond_v, uncond=uncond_v, guidance_scale=video_scale, skimmed_scale=skimmed_scale)
-                            pred_a = (
-                                apply_guidance(latent=audio, cond=cond_a, uncond=uncond_a, guidance_scale=audio_scale, skimmed_scale=skimmed_scale)
-                                if (cond_a is not None and uncond_a is not None)
-                                else cond_a
-                            )
+                    pred_v, pred_a = predict(inputs[0], step_t)
+                    if use_guidance:
+                        if parallel_cfg:
+                            pred_v, uncond_v = self._gather_cfg(pred_v)
+                            if pred_a is not None:
+                                pred_a, uncond_a = self._gather_cfg(pred_a)
                         else:
-                            t_c = build_timesteps(layout=layout_cond, video_t=step_t, audio_t=step_t)
-                            cond_v, cond_a = model(
-                                video_latents=video,
-                                audio_latents=audio,
-                                text_embeds=prompt_embeds,
-                                layout=layout_cond,
-                                coords=coords_cond,
-                                timestep=t_c,
-                                **extra_ref,
-                            )
-                            assert layout_uncond is not None and coords_uncond is not None and neg_embeds is not None
-                            t_u = build_timesteps(layout=layout_uncond, video_t=step_t, audio_t=step_t)
-                            uncond_v, uncond_a = model(
-                                video_latents=video,
-                                audio_latents=audio,
-                                text_embeds=neg_embeds,
-                                layout=layout_uncond,
-                                coords=coords_uncond,
-                                timestep=t_u,
-                                **extra_ref,
-                            )
-                            pred_v = apply_guidance(latent=video, cond=cond_v, uncond=uncond_v, guidance_scale=video_scale, skimmed_scale=skimmed_scale)
-                            pred_a = (
-                                apply_guidance(latent=audio, cond=cond_a, uncond=uncond_a, guidance_scale=audio_scale, skimmed_scale=skimmed_scale)
-                                if (cond_a is not None and uncond_a is not None)
-                                else cond_a
-                            )
-
-                    with ProfilingContext4DebugL1("step_post"):
-                        self.scheduler.step(step_t, pred_v, pred_a)
+                            uncond_v, uncond_a = predict(inputs[1], step_t)
+                        pred_v = apply_guidance(latent=scheduler.video_latents, cond=pred_v, uncond=uncond_v, guidance_scale=video_scale, skimmed_scale=skimmed_scale)
+                        if pred_a is not None:
+                            pred_a = apply_guidance(latent=scheduler.audio_latents, cond=pred_a, uncond=uncond_a, guidance_scale=audio_scale, skimmed_scale=skimmed_scale)
+                    scheduler.step(step_t, pred_v, pred_a)
 
     def _run_generation(self, input_info, *, override_preview_steps: int | None = None, override_refiner_steps: int | None = None):
         assert self.preview_model is not None and self.text_encoder is not None and self.scheduler is not None
@@ -339,7 +289,9 @@ class Magi2PreviewRunner(Magi2PreviewBaseRunner):
             prompt = ensure_figure_phrase(prompt)
 
         negative_prompt = input_info.negative_prompt
-        use_guidance = bool(self.config.get("enable_cfg", True))
+        use_guidance = self.config["enable_cfg"] and (
+            input_info.guidance_scale > 1.0 or (input_info.generate_audio and input_info.audio_guidance_scale > 1.0) or (req_enable_refiner and input_info.refiner_guidance_scale > 1.0)
+        )
 
         # Ensure Refiner is offloaded to pinned CPU during Stage 1 when stage_offload is active.
         if self.stage_offload and self.refiner_model is not None:
@@ -389,39 +341,17 @@ class Magi2PreviewRunner(Magi2PreviewBaseRunner):
             seed=int(input_info.seed),
         )
 
-        layout_cond, coords_cond = self._build_packed_inputs(
-            video_thw=preview_thw,
-            audio_tokens=audio_tokens,
-            text_tokens=prompt_embeds.shape[0],
-            ref_latent_hw=ref_latent_hw,
-            ref_patch_counts=ref_patch_counts,
-        )
-        if neg_embeds is not None:
-            layout_uncond, coords_uncond = self._build_packed_inputs(
-                video_thw=preview_thw,
-                audio_tokens=audio_tokens,
-                text_tokens=neg_embeds.shape[0],
-                ref_latent_hw=ref_latent_hw,
-                ref_patch_counts=ref_patch_counts,
-            )
-        else:
-            layout_uncond, coords_uncond = None, None
-
-        skimmed_scale = float(input_info.skimmed_guidance_scale) if input_info.use_skimmed_guidance else None
         self._denoise_stage(
-            model=self.preview_model,
-            steps=preview_steps,
-            video_scale=float(input_info.guidance_scale),
-            audio_scale=float(input_info.audio_guidance_scale),
-            skimmed_scale=skimmed_scale,
-            layout_cond=layout_cond,
-            coords_cond=coords_cond,
-            prompt_embeds=prompt_embeds,
-            layout_uncond=layout_uncond,
-            coords_uncond=coords_uncond,
-            neg_embeds=neg_embeds,
+            self.preview_model,
+            prompt_embeds,
+            neg_embeds,
+            video_scale=input_info.guidance_scale,
+            audio_scale=input_info.audio_guidance_scale,
+            skimmed_scale=input_info.skimmed_guidance_scale if input_info.use_skimmed_guidance else None,
             ref_patches=ref_patches,
             ref_special=ref_special,
+            ref_latent_hw=ref_latent_hw,
+            ref_patch_counts=ref_patch_counts,
         )
 
         # Stage 2: Refiner (1080p)
@@ -438,36 +368,7 @@ class Magi2PreviewRunner(Magi2PreviewBaseRunner):
             refiner_steps = int(override_refiner_steps if override_refiner_steps is not None else input_info.refiner_steps)
             self.scheduler.prepare_refiner_handoff(target_thw=target_thw, num_steps=refiner_steps, device=self.device)
 
-            ref_layout_c, ref_coords_c = self._build_packed_inputs(
-                video_thw=target_thw,
-                audio_tokens=0,
-                text_tokens=prompt_embeds.shape[0],
-            )
-            if neg_embeds is not None:
-                ref_layout_u, ref_coords_u = self._build_packed_inputs(
-                    video_thw=target_thw,
-                    audio_tokens=0,
-                    text_tokens=neg_embeds.shape[0],
-                )
-            else:
-                ref_layout_u, ref_coords_u = None, None
-
-            self._denoise_stage(
-                model=self.refiner_model,
-                steps=refiner_steps,
-                video_scale=float(input_info.refiner_guidance_scale),
-                audio_scale=1.0,
-                skimmed_scale=None,
-                layout_cond=ref_layout_c,
-                coords_cond=ref_coords_c,
-                prompt_embeds=prompt_embeds,
-                layout_uncond=ref_layout_u,
-                coords_uncond=ref_coords_u,
-                neg_embeds=neg_embeds,
-                ref_patches=None,
-                ref_special=None,
-                stage_name="Stage 2",
-            )
+            self._denoise_stage(self.refiner_model, prompt_embeds, neg_embeds, video_scale=input_info.refiner_guidance_scale, stage_name="Refiner")
 
             if self.stage_offload:
                 self.refiner_model.offload_to_cpu()

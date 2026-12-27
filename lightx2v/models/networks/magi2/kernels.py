@@ -45,6 +45,7 @@ from lightx2v_platform.ops.norm.nvidia.mhc import (
 from lightx2v_platform.ops.rope.qknorm_rope import qknorm_rope_pack
 
 from . import sage2_dispatch
+from .ops import magi2_modality_linear_op
 from .packing import _get_process_group, cached_modality_runs, clear_modality_cache
 from .packing import register_process_group as register_process_group
 from .packing import split_modality_ids as split_modality_ids
@@ -231,37 +232,6 @@ def magi2_modality_fp8_linear_op(x: torch.Tensor, weights: Sequence[torch.Tensor
 @magi2_modality_fp8_linear_op.register_fake
 def _magi2_modality_fp8_linear_fake(x: torch.Tensor, weights: Sequence[torch.Tensor], scales: Sequence[torch.Tensor], modality_ids: torch.Tensor, activation_qmax: float | None = None) -> torch.Tensor:
     return x.new_empty((x.shape[0], weights[0].shape[1]))
-
-
-@torch.library.custom_op("lightx2v::magi2_modality_linear", mutates_args=())
-def magi2_modality_linear_op(
-    x: torch.Tensor,
-    weights: Sequence[torch.Tensor],
-    modality_ids: torch.Tensor,
-) -> torch.Tensor:
-    w0 = weights[0]
-    if x.dtype != w0.dtype:
-        x = x.to(w0.dtype)
-    if len(weights) == 1:
-        return torch.mm(x, w0)
-    runs = cached_modality_runs(modality_ids)
-    if len(runs) == 1:
-        # Single-modality SP rank (e.g. ranks 0..6 in 10s SP8): zero-copy single GEMM.
-        return torch.mm(x, weights[runs[0][2]])
-    out = x.new_empty((*x.shape[:-1], w0.shape[1]))
-    for start, count, modality in runs:
-        torch.mm(x.narrow(0, start, count), weights[modality], out=out.narrow(0, start, count))
-    return out
-
-
-@magi2_modality_linear_op.register_fake
-def _magi2_modality_linear_fake(
-    x: torch.Tensor,
-    weights: Sequence[torch.Tensor],
-    modality_ids: torch.Tensor,
-) -> torch.Tensor:
-    w0 = weights[0]
-    return x.new_empty((*x.shape[:-1], w0.shape[1]), dtype=w0.dtype)
 
 
 # ---------------------------------------------------------------------------

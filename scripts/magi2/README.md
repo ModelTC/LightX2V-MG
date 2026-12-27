@@ -6,7 +6,7 @@ Run from the LightX2V repository root with 8 GPUs, PyTorch 2.11+, Triton 3.6+ an
 
 ## Multi-platform inference
 
-The existing H100 and RTX 5090 presets use WeightModule. The [multi-platform presets](modules/README.md) use `--model_cls magi2` with `model_variant=base` or `model_variant=preview`. Both models have [MLU590 launchers](../platforms/mlu/MAGI2.md).
+Use `--model_cls magi2` for the release or `--model_cls magi2-preview` for Preview. Both load weights through WeightModule. See the [BF16 presets and migration guide](bf16/README.md) and [MLU590 launchers](../platforms/mlu/MAGI2.md).
 
 ## Download weights
 
@@ -33,7 +33,7 @@ For the HTTP server, try the [text](server/post_magi2_t2av.py) or [image](server
 
 ## Presets
 
-Set `--config_json` to the preset matching your GPU and weights. Adjust duration with `--seconds`, resolution with `--resolution` (540p or 720p) and frame rate with `--fps` (12.5 or 25).
+Append `--config_json PATH` to any launcher command to override the default preset. Adjust duration with `--seconds`, resolution with `--resolution` (540p or 720p) and frame rate with `--fps` (12.5 or 25).
 
 | GPU | Configuration |
 | --- | --- |

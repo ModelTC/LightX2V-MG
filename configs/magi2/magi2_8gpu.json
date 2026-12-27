@@ -1,11 +1,11 @@
 {
-  "model_variant": "base",
+  "moe_backend": "torch",
   "cpu_offload": true,
   "offload_granularity": "block",
   "pin_cpu_memory": true,
   "text_encoder_cpu_offload": true,
   "vae_cpu_offload": true,
-  "video_decoder": "turbo",
+  "vae_decode_parallel": false,
   "feature_caching": "NoCaching",
   "use_compile": true,
   "warmup": true,
@@ -14,6 +14,7 @@
     "seq_p_attn_type": "ulysses"
   },
   "request_defaults": {
+    "video_decoder": "turbo",
     "size": [720, 1280],
     "seconds": 2.0,
     "infer_steps": 16,

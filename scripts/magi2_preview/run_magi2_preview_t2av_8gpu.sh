@@ -13,4 +13,5 @@ torchrun --nproc_per_node=8 -m lightx2v.infer \
   --config_json "$lightx2v_path/configs/magi2_preview/magi2_preview_8gpu_cfg2_sp4_ep4.json" \
   --prompt "A golden retriever sprints across wet sand along an ocean shoreline at sunset, ocean waves crashing with natural ambient surf sound." \
   --seed 42 \
-  --save_result_path "$lightx2v_path/save_results/output_magi2_preview_t2av_8gpu.mp4"
+  --save_result_path "$lightx2v_path/save_results/output_magi2_preview_t2av_8gpu.mp4" \
+  "$@"

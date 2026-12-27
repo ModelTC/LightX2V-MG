@@ -17,10 +17,11 @@ from lightx2v.common.ops.utils import create_pin_tensor
 from lightx2v.models.networks.base_model import BaseTransformerModel
 from lightx2v.models.networks.magi2.checkpoint_io import (
     Magi2ExpertShard,
+    checkpoint_weight_sizes,
     stream_magi2_units,
 )
-from lightx2v.models.networks.magi2.kernels import clear_magi2_runtime_caches
-from lightx2v.models.networks.magi2.weights.common import expand_modality_weights
+from lightx2v.models.networks.magi2.ops import clear_magi2_runtime_caches
+from lightx2v.models.networks.magi2.weights.common import Magi2LinearWeight, expand_modality_weights
 from lightx2v.utils.memory import maybe_empty_cache
 from lightx2v_platform.base.global_var import AI_DEVICE
 
@@ -51,9 +52,11 @@ def _move_weight_module_to_device(root: WeightModule, device: torch.device, *, n
                 setattr(leaf, lora_attr, val.to(device, non_blocking=non_blocking))
 
 
-def _offload_weight_module_to_cpu(root: WeightModule, *, pin_memory: bool = True) -> None:
+def _offload_weight_module_to_cpu(root: WeightModule, *, pin_memory: bool = True, selected=None) -> None:
     """Offload immutable inference WeightModule tensors to CPU (instant free if CPU copy already exists)."""
     for _, leaf in root.named_weight_leaves():
+        if selected is not None and leaf not in selected:
+            continue
         for attr_name, dev_t, pin_t in _leaf_gpu_and_cpu_tensors(leaf):
             if pin_t is None and dev_t is not None:
                 if dev_t.device.type != "cpu":
@@ -94,7 +97,7 @@ def _validate_weight_module_loaded(name: str, roots: tuple[WeightModule, ...]) -
                     else:
                         gpu_bytes += nbytes
                 if pin_t is not None:
-                    cpu_bytes += pin_t.numel() * pin_t.element_size()
+                    cpu_bytes += pin_t.nbytes
     if missing:
         raise ValueError(f"{name}: {len(missing)} WeightModule leaf tensor(s) not loaded, first: {missing[:8]}")
     return gpu_bytes, cpu_bytes
@@ -130,8 +133,23 @@ class Magi2BaseModel(BaseTransformerModel):
             self._check_arch_config(self.arch_config, model_path)
 
         self.shard = self._build_expert_shard()
-        self.pin_cpu_weights = bool(config.get("pin_cpu_weights", True))
+        self.stacked = self._loader_mode == "official" and config.get("moe_backend") in ("grouped", "torch")
+        self.linear_group = self.sp_group if self.stacked and (config.get("parallel") or {}).get("shard_linear") else None
+        pin_default = config.get("pin_cpu_memory", False) if self.stacked else config.get("pin_cpu_weights", True)
+        self.pin_cpu_weights = bool(config.get("magi2_pin_cpu_weights", pin_default))
+        self._stage_experts = None
+        if self.stacked and (param_dtype != torch.bfloat16 or self.dit_quantized or config.get("dit_quant_scheme", "Default") != "Default" or config.get("do_mm_calib") or lora_path):
+            raise ValueError("MAGI-2 grouped/torch MoE requires plain BF16 weights")
+        if config.get("magi2_pack_experts"):
+            from lightx2v_platform.ops.offload import get_expert_unpacker
+
+            if not (self.stacked and self.cpu_offload and self.offload_granularity == "block" and self.pin_cpu_weights and get_expert_unpacker(device) is not None):
+                raise ValueError("magi2_pack_experts requires pinned BF16 block offload and a backend with unpack_expert")
         self.cpu_offload_block_contiguous = bool(config.get("cpu_offload_block_contiguous", False))
+        if self.cpu_offload_block_contiguous and (not self.pin_cpu_weights or config.get("magi2_pack_experts")):
+            raise ValueError("Contiguous block offload requires pinned, uncompressed weights")
+        self._dynamic_slots = self.cpu_offload and self.offload_granularity == "block" and config.get("moe_backend") in ("grouped", "torch") and not self.cpu_offload_block_contiguous
+        self._buffers_released = self._dynamic_slots
         self.resident_block_indices: frozenset[int] = frozenset()
         self.adapters_on_device: bool = False
         self._on_gpu: bool = False
@@ -175,24 +193,54 @@ class Magi2BaseModel(BaseTransformerModel):
             num_experts=self.arch_config.moe_num_experts,
         )
 
+    def _plan_block_budget(self, budget_gb: float) -> None:
+        linear_size = dist.get_world_size(self.linear_group) if self.linear_group is not None else 1
+        adapters, sizes = checkpoint_weight_sizes(self.model_path, self._loader_mode, self.shard, self.param_dtype, linear_size)
+        remaining = int(budget_gb * 1024**3)
+        self.adapters_on_device = self.config.get("pre_post_resident", True) and (self.stacked or remaining >= adapters)
+        if self.adapters_on_device:
+            remaining -= adapters
+
+        # An entirely resident family no longer needs its two device slots.
+        mm = set(self.arch_config.mm_layers)
+        families = (sorted(mm), sorted(set(sizes) - mm))
+        remaining -= sum(2 * sizes[group[0]] for group in families if group)
+        resident = set()
+        for group in families:
+            if not group:
+                continue
+            size = sizes[group[0]]
+            count = max(0, remaining // size)
+            if remaining >= (len(group) - 2) * size:
+                resident.update(group)
+                remaining -= (len(group) - 2) * size
+            else:
+                resident.update(group[i] for i in uniform_resident_indices(len(group), count))
+                remaining -= count * size
+        self.resident_block_indices = frozenset(resident)
+
     def _plan_residency(self, *, initially_on_cpu: bool | None) -> None:
         block_offload = self.cpu_offload and self.offload_granularity == "block"
         if block_offload:
-            pre_post = self.config.get("pre_post_resident", True)
-            first_block = self.config.get("first_block_resident", True)
-            if not isinstance(pre_post, bool) or not isinstance(first_block, bool):
-                raise ValueError("pre_post_resident and first_block_resident must be booleans")
-            self.adapters_on_device = pre_post
-            count = self.config.get("offload_resident_blocks", int(first_block))
-            # Keeping the entire multimodal family saves both of its staging slots.
-            arch = self.arch_config
-            if arch.mm_layers and count >= len(arch.mm_layers):
-                main = [i for i in range(arch.num_layers) if i not in arch.mm_layers]
-                selected = uniform_resident_indices(len(main), count - len(arch.mm_layers))
-                self.resident_block_indices = frozenset(arch.mm_layers).union(main[i] for i in selected)
+            budget = float(self.config.get("magi2_block_resident_gb", 0))
+            if budget > 0:
+                self._plan_block_budget(budget)
             else:
-                self.resident_block_indices = frozenset(uniform_resident_indices(arch.num_layers, count))
-            logger.info(f"[magi2] {self._model_label} block offload: pre/post resident={pre_post}, resident blocks={sorted(self.resident_block_indices)}")
+                pre_post = self.config.get("pre_post_resident", True)
+                first_block = self.config.get("first_block_resident", not self.stacked)
+                if not isinstance(pre_post, bool) or not isinstance(first_block, bool):
+                    raise ValueError("pre_post_resident and first_block_resident must be booleans")
+                self.adapters_on_device = pre_post
+                count = self.config.get("offload_resident_blocks", int(first_block))
+                # Keeping the entire multimodal family saves both of its staging slots.
+                arch = self.arch_config
+                if arch.mm_layers and count >= len(arch.mm_layers):
+                    main = [i for i in range(arch.num_layers) if i not in arch.mm_layers]
+                    selected = uniform_resident_indices(len(main), count - len(arch.mm_layers))
+                    self.resident_block_indices = frozenset(arch.mm_layers).union(main[i] for i in selected)
+                else:
+                    self.resident_block_indices = frozenset(uniform_resident_indices(arch.num_layers, count))
+            logger.info(f"[magi2] {self._model_label} block offload: pre/post resident={self.adapters_on_device}, resident blocks={sorted(self.resident_block_indices)}")
         elif not self.cpu_offload:
             self.resident_block_indices = frozenset(range(self.arch_config.num_layers))
             self.adapters_on_device = True
@@ -223,9 +271,29 @@ class Magi2BaseModel(BaseTransformerModel):
             resident_block_indices=self.resident_block_indices,
         )
         self.post_weight = self.post_weight_class(self.config)
+        if self.linear_group is not None:
+            for _, leaf in self.transformer_weights.named_weight_leaves():
+                if isinstance(leaf, Magi2LinearWeight) and not leaf.tensor_name.endswith(".linear_g.weight"):
+                    leaf.group = self.linear_group
+
+    def _reserve_experts(self) -> None:
+        pack = self.config.get("magi2_pack_experts", False)
+        if not self.stacked or not self.pin_cpu_weights or self.cpu_offload_block_contiguous or not (pack or self.config.get("magi2_preallocate_experts")):
+            return
+        arch = self.arch_config
+        experts = self.shard.local_num_heads * arch.moe_num_experts
+        dim = arch.split_merge_dim // arch.moe_num_heads
+        width = arch.moe_expert_intermediate_size
+        for idx in self.transformer_weights.main_offload_indices:
+            block = self.transformer_weights.blocks[idx]
+            if block.is_moe_layer:
+                moe = block.mlp.moe_mlp
+                moe.experts_w13.reserve(torch.Size((experts, 2 * width, dim)), pack=pack)
+                moe.experts_w2.reserve(torch.Size((experts, dim, width)), pack=pack)
 
     def _init_weights_impl(self, weight_dict=None) -> None:
         self._build_weight_containers()
+        self._reserve_experts()
 
         if weight_dict is not None:
             self._load_from_weight_dict(weight_dict)
@@ -240,6 +308,17 @@ class Magi2BaseModel(BaseTransformerModel):
             (self.pre_weight, self.transformer_weights.blocks, self.post_weight),
         )
         total_bytes = gpu_bytes + cpu_bytes
+        budget = float(self.config.get("magi2_resident_budget_gb", 0))
+        if self._loader_mode == "preview" and self.config.get("stage_offload") and not self.cpu_offload and budget > 0:
+            self._stage_experts = set()
+            remaining = total_bytes - int(budget * 1024**3)
+            for block in reversed(self.transformer_weights.blocks):
+                if block.is_moe_layer and remaining > 0:
+                    moe = block.mlp.moe_mlp
+                    for leaf in (moe.experts_w13, moe.experts_w2):
+                        if remaining > 0:
+                            self._stage_experts.add(leaf)
+                            remaining -= leaf.state_dict()[leaf.tensor_name].nbytes
         if gpu_bytes and cpu_bytes:
             logger.info(f"[magi2] loaded {self._model_label} (ep={self.shard.ep_size}): {total_bytes / (1024**3):.2f} GiB (gpu={gpu_bytes / (1024**3):.2f} GiB, cpu={cpu_bytes / (1024**3):.2f} GiB)")
         else:
@@ -259,11 +338,12 @@ class Magi2BaseModel(BaseTransformerModel):
                 prepare_contiguous_group(self.transformer_weights.offload_main_group, weight_dict)
 
         # Load CUDA offload buffer templates BEFORE source blocks (CPU loading pops from weight_dict).
-        with self._device_ctx():
-            if self.transformer_weights.offload_mm_block_cuda_buffers is not None:
-                self.transformer_weights.offload_mm_block_cuda_buffers.load(weight_dict)
-            if self.transformer_weights.offload_main_block_cuda_buffers is not None:
-                self.transformer_weights.offload_main_block_cuda_buffers.load(weight_dict)
+        if not self._dynamic_slots:
+            with self._device_ctx():
+                if self.transformer_weights.offload_mm_block_cuda_buffers is not None:
+                    self.transformer_weights.offload_mm_block_cuda_buffers.load(weight_dict)
+                if self.transformer_weights.offload_main_block_cuda_buffers is not None:
+                    self.transformer_weights.offload_main_block_cuda_buffers.load(weight_dict)
         self.pre_weight.load(weight_dict)
         self.transformer_weights.blocks.load(weight_dict)
         self.post_weight.load(weight_dict)
@@ -333,7 +413,9 @@ class Magi2BaseModel(BaseTransformerModel):
             adapters_on_device=self.adapters_on_device if self._use_hybrid else None,
             pin_cpu=self.pin_cpu_weights,
             pin_expert_down_blocks=self.config.get("pin_expert_down_blocks", 0),
-            max_workers=int(self.config.get("load_workers", 8)),
+            max_workers=int(self.config.get("load_workers", self.config.get("magi2_load_workers", 8))),
+            stacked=self.stacked,
+            linear_group=self.linear_group,
         ):
             if uname == "pre_adapter":
                 self.pre_weight.load(unit_dict)
@@ -361,11 +443,12 @@ class Magi2BaseModel(BaseTransformerModel):
                         family_layouts=family_layouts,
                     )
                 else:
-                    with self._device_ctx():
-                        if block_idx == mm_template and self.transformer_weights.offload_mm_block_cuda_buffers is not None:
-                            self.transformer_weights.offload_mm_block_cuda_buffers.load(unit_dict)
-                        if block_idx == main_template and self.transformer_weights.offload_main_block_cuda_buffers is not None:
-                            self.transformer_weights.offload_main_block_cuda_buffers.load(unit_dict)
+                    if not self._dynamic_slots:
+                        with self._device_ctx():
+                            if block_idx == mm_template and self.transformer_weights.offload_mm_block_cuda_buffers is not None:
+                                self.transformer_weights.offload_mm_block_cuda_buffers.load(unit_dict)
+                            if block_idx == main_template and self.transformer_weights.offload_main_block_cuda_buffers is not None:
+                                self.transformer_weights.offload_main_block_cuda_buffers.load(unit_dict)
                     self.transformer_weights.blocks[block_idx].load(unit_dict)
             del unit_dict
 
@@ -374,6 +457,35 @@ class Magi2BaseModel(BaseTransformerModel):
                 raise RuntimeError("Contiguous MM offload group was not populated from checkpoint")
             if main_offload_set and "main" not in family_layouts:
                 raise RuntimeError("Contiguous Main offload group was not populated from checkpoint")
+
+    def _set_block_buffers(self, *, release: bool) -> None:
+        weights = self.transformer_weights
+        for indices, slots in (
+            (weights.mm_offload_indices, weights.offload_mm_block_cuda_buffers),
+            (weights.main_offload_indices, weights.offload_main_block_cuda_buffers),
+        ):
+            if not indices:
+                continue
+            template = weights.blocks[indices[0]]
+            for slot in slots:
+                for (_, source), (_, target) in zip(template.named_weight_leaves(), slot.named_weight_leaves(), strict=True):
+                    for attr, _, cpu in _leaf_gpu_and_cpu_tensors(source):
+                        if release:
+                            setattr(target, attr, None)
+                            buffer = None
+                        elif isinstance(cpu, torch.Tensor):
+                            buffer = torch.empty_like(cpu, device=self.device)
+                        else:
+                            # Packed experts retain the shape and dtype of the original BF16 matrix.
+                            buffer = torch.empty(cpu.shape, dtype=cpu.dtype, device=self.device)
+                        setattr(target, f"{attr}_cuda_buffer", buffer)
+        self._buffers_released = release
+
+    def release_block_buffers(self) -> None:
+        if self._dynamic_slots and not self._buffers_released:
+            self.transformer_infer.reset_offload_managers()
+            clear_magi2_runtime_caches()
+            self._set_block_buffers(release=True)
 
     def _init_offload_manager(self) -> None:
         self.transformer_infer.init_offload_managers(self.transformer_weights, self.device)
@@ -406,15 +518,18 @@ class Magi2BaseModel(BaseTransformerModel):
         if not self._on_gpu:
             return
         torch_device_module.synchronize(self.device)
-        _offload_weight_module_to_cpu(self.pre_weight, pin_memory=self.pin_cpu_weights)
-        _offload_weight_module_to_cpu(self.transformer_weights.blocks, pin_memory=self.pin_cpu_weights)
-        _offload_weight_module_to_cpu(self.post_weight, pin_memory=self.pin_cpu_weights)
+        if self._stage_experts is None:
+            _offload_weight_module_to_cpu(self.pre_weight, pin_memory=self.pin_cpu_weights)
+            _offload_weight_module_to_cpu(self.post_weight, pin_memory=self.pin_cpu_weights)
+        _offload_weight_module_to_cpu(self.transformer_weights.blocks, pin_memory=self.pin_cpu_weights, selected=self._stage_experts)
         clear_magi2_runtime_caches()
         self._on_gpu = False
         torch_device_module.empty_cache()
 
     def _run_with_residency(self, fn):
         if self.cpu_offload and self.offload_granularity == "block":
+            if self._buffers_released:
+                self._set_block_buffers(release=False)
             if self.adapters_on_device:
                 return fn()
             _move_weight_module_to_device(self.pre_weight, self.device, non_blocking=True)

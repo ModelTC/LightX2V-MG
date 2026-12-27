@@ -64,67 +64,20 @@ def _resolve_base_paths(config: dict, model_path: str, *, use_turbo: bool) -> No
         config["turbo_vae_ckpt"] = _require_path(config.get("turbo_vae_ckpt") or os.path.join(model_path, "turbo_vae"), "turbo_vae checkpoint")
 
 
-def _load_base_config(deployment: dict) -> dict:
-    root = deployment["model_path"]
-    config = merge_config(
-        {
-            "model_cls": "magi2",
-            "base_ckpt": os.path.join(root, "base"),
-            "video_decoder": "turbo",
-            "video_codec_options": {"crf": "17", "preset": "medium", "bf": "0"},
-            "text_encoder_cpu_offload": True,
-            "vae_cpu_offload": True,
-            "cpu_offload": True,
-            "offload_granularity": "block",
-            "pin_cpu_memory": True,
-            "enable_cfg": False,
-            "use_compile": True,
-            "warmup": True,
-            "request_defaults": {"seed": 42, "size": [720, 1280]},
-        },
-        deployment,
-    )
-    if config["video_decoder"] not in ("turbo", "wan"):
-        raise ValueError("MAGI-2 video_decoder must be turbo or wan")
-    _resolve_base_paths(config, root, use_turbo=config["video_decoder"] == "turbo")
-    for key in ("audio_vae_ckpt", "audio_latent_stats_path"):
-        _require_path(config[key], key)
-
+def validate_deployment(config: dict) -> None:
+    if config.get("model_variant") is not None:
+        raise ValueError("Remove model_variant from MAGI-2 configs. Use --model_cls magi2 or --model_cls magi2-preview and the corresponding preset.")
     parallel = config.get("parallel") or {}
-    sp = parallel.get("seq_p_size", 1)
-    if sp not in (1, 2, 4, 8) or parallel.get("seq_p_attn_type", "ulysses") != "ulysses" or config.get("ep_size", parallel.get("ep_size", sp)) != sp:
-        raise ValueError("MAGI-2 uses the same Ulysses SP and EP group of 1, 2, 4 or 8 devices")
-    if config.get("moe_backend", "torch") not in ("torch", "grouped"):
+    if parallel.get("pp_size", 1) != 1:
+        raise ValueError("MAGI-2 does not support pipeline parallelism")
+    if parallel.get("seq_p_size", 1) < 1 or parallel.get("seq_p_attn_type", "ulysses") != "ulysses":
+        raise ValueError("MAGI-2 requires positive seq_p_size and Ulysses attention")
+    if config.get("moe_backend") not in (None, "torch", "grouped"):
         raise ValueError("moe_backend must be torch or grouped")
-    chunk = config.get("moe_chunk_size", 0)
-    if type(chunk) is not int or chunk < 0:
-        raise ValueError("moe_chunk_size must be a non-negative integer")
-    if parallel.get("shard_linear") and (sp == 1 or (config["cpu_offload"] and config.get("offload_granularity") != "block")):
-        raise ValueError("shard_linear requires seq_p_size > 1 and resident weights or block offload")
-    devices = config.get("text_encoder_devices", 1)
-    if type(devices) is not int or devices < 1:
-        raise ValueError("text_encoder_devices must be a positive integer")
-    if config.get("attention_backend", "auto") not in ("auto", "fused"):
-        raise ValueError("attention_backend must be auto or fused")
-    if devices > 1 and config["text_encoder_cpu_offload"]:
-        raise ValueError("A distributed text encoder requires text_encoder_cpu_offload=false")
-    if config["enable_cfg"] or parallel.get("cfg_p_size", 1) != 1 or parallel.get("tensor_p_size", 1) != 1:
-        raise ValueError("MAGI-2 base does not use CFG or tensor parallelism")
-    return config
 
 
 def load_config(deployment_config: dict) -> dict:
-    if "model_variant" in deployment_config:
-        if deployment_config["model_variant"] == "preview":
-            from .preview_config import load_config as load_preview_config
-
-            return load_preview_config(deployment_config)
-        if deployment_config["model_variant"] != "base":
-            raise ValueError("MAGI-2 model_variant must be base or preview")
-        if (deployment_config.get("parallel") or {}).get("pp_size", 1) != 1:
-            raise ValueError("MAGI-2 does not support pipeline parallelism")
-        return _load_base_config(deployment_config)
-
+    validate_deployment(deployment_config)
     import torch.distributed as dist
 
     from lightx2v.models.networks.magi2.checkpoint_io import resolve_magi2_arch_config
@@ -133,24 +86,25 @@ def load_config(deployment_config: dict) -> dict:
     if not model_path:
         raise ValueError("MAGI-2 requires model_path pointing to sand-ai/MAGI-2 (or MAGI-2-Dev)")
 
+    stacked = deployment_config.get("moe_backend") in ("grouped", "torch")
     config = {
         "model_cls": "magi2",
         "attn_type": "flash_attn3",
         "sage2_load_balance": True,
         "use_turbo_vae": True,
-        "vae_decode_parallel": True,
+        "vae_decode_parallel": not stacked,
         "text_encoder_cpu_offload": True,
         "vae_cpu_offload": True,
-        "cpu_offload": False,
+        "cpu_offload": stacked,
         "offload_granularity": "block",
         "cpu_offload_block_contiguous": False,
         "pre_post_resident": True,
-        "first_block_resident": True,
+        "first_block_resident": not stacked,
         "pin_cpu_weights": True,
         "use_compile": True,
         "warmup": True,
         "enable_cfg": False,
-        "audio_latent_fps": MAGI2_AUDIO_LATENT_FPS,
+        "audio_latent_fps": 43.066 if stacked else MAGI2_AUDIO_LATENT_FPS,
         "time_pos_fps": 5.0,
         "audio_sampling_rate": MAGI2_AUDIO_SAMPLE_RATE,
         "request_defaults": {
@@ -168,6 +122,9 @@ def load_config(deployment_config: dict) -> dict:
             "reference_groups": [],
         },
     }
+    if stacked:
+        config["pin_cpu_memory"] = True
+        config["video_codec_options"] = {"crf": "17", "preset": "medium", "bf": "0"}
     config = merge_config(config, deployment_config)
     if config.get("magi2_slot_graph"):
         if not config["use_compile"] or config.get("compile_backend", "default") != "default" or not config.get("magi2_fullgraph"):
@@ -240,7 +197,7 @@ def load_config(deployment_config: dict) -> dict:
     tensor_p_size = int(parallel.get("tensor_p_size", 1))
     if tensor_p_size != 1:
         raise ValueError(f"MAGI-2 uses Ulysses SP + MoE EP and requires tensor_p_size=1, got {tensor_p_size}")
-    if cfg_p_size != 1:
+    if cfg_p_size != 1 or config["enable_cfg"]:
         raise ValueError(f"Official MAGI-2 does not use classifier-free guidance and requires cfg_p_size=1, got {cfg_p_size}")
 
     if config["attn_type"] == "sage_attn2_sparse" and seq_p_size != 8:
@@ -249,6 +206,22 @@ def load_config(deployment_config: dict) -> dict:
     configure_expert_parallelism(config, seq_p_size, arch.moe_num_heads)
     if arch.num_attention_heads % seq_p_size != 0 or arch.num_query_groups % seq_p_size != 0:
         raise ValueError(f"MAGI-2 seq_p_size ({seq_p_size}) must divide num_attention_heads ({arch.num_attention_heads}) and num_query_groups ({arch.num_query_groups})")
+
+    if stacked:
+        if parallel.get("ep_size", seq_p_size) != seq_p_size:
+            raise ValueError("Grouped MAGI-2 requires the same Ulysses SP and EP group")
+        if config.get("dit_quantized") or config.get("attn_type") != "flash_attn3":
+            raise ValueError("moe_backend=torch/grouped requires BF16 DiT weights and attention_backend=auto or fused")
+        if config.get("attention_backend", "auto") not in ("auto", "fused"):
+            raise ValueError("attention_backend must be auto or fused")
+        chunk = config.get("moe_chunk_size", 0)
+        if type(chunk) is not int or chunk < 0:
+            raise ValueError("moe_chunk_size must be a non-negative integer")
+    if parallel.get("shard_linear") and (not stacked or seq_p_size == 1 or (config["cpu_offload"] and config["offload_granularity"] != "block")):
+        raise ValueError("shard_linear requires moe_backend=torch/grouped, seq_p_size > 1 and resident weights or block offload")
+    devices = config.get("text_encoder_devices", 1)
+    if type(devices) is not int or devices < 1 or (devices > 1 and config["text_encoder_cpu_offload"]):
+        raise ValueError("text_encoder_devices must be positive and requires text_encoder_cpu_offload=false for multiple devices")
 
     chunk = parallel.get("sp_head_chunk", 0)
     if type(chunk) is not int or chunk < 0 or (chunk and (seq_p_size != arch.num_query_groups or arch.num_attention_heads % (seq_p_size * chunk))):

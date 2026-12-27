@@ -115,7 +115,9 @@ class _Magi2TwoFamilyOffloadMixin:
             return state
 
         caller = torch_device_module.current_stream(self.load_stream.device)
+        self.compute_stream = caller
         self.load_stream.wait_stream(caller)
+        wait_on_host = self.config.get("magi2_prefetch_wait_on_host", False)
 
         def _prefetch(mgr: EventSlotWeightAsyncStreamManager, slot_idx: int, pos: int, indices: list[int]) -> None:
             if mgr.contiguous_transfer is not None:
@@ -125,35 +127,38 @@ class _Magi2TwoFamilyOffloadMixin:
 
         assigned: dict[int, tuple[list[int], EventSlotWeightAsyncStreamManager, int]] = {}
         cursors: dict[int, int] = {}
-        for indices, mgr in self._family_managers:
-            count = min(2, len(indices))
-            for slot_idx in range(count):
-                b_idx = indices[slot_idx]
-                _prefetch(mgr, slot_idx, slot_idx, indices)
-                assigned[b_idx] = (indices, mgr, slot_idx)
-            cursors[id(mgr)] = count
-
         try:
+            for indices, mgr in self._family_managers:
+                count = min(2, len(indices))
+                for slot_idx in range(count):
+                    b_idx = indices[slot_idx]
+                    _prefetch(mgr, slot_idx, slot_idx, indices)
+                    assigned[b_idx] = (indices, mgr, slot_idx)
+                cursors[id(mgr)] = count
             for block_idx in range(len(blocks)):
                 if block_idx in resident:
                     state = self.run_block(block_idx, blocks[block_idx], state, *step_args)
                     continue
                 indices, mgr, slot_idx = assigned.pop(block_idx)
-                slot = mgr.wait_ready(slot_idx, stream=self.compute_stream)
+                slot = mgr.wait_ready(slot_idx, stream=caller, wait_on_host=wait_on_host)
                 if self._slot_graphs is None:
                     state = self.run_block(block_idx, slot, state, *step_args)
                 else:
                     state = self._slot_graphs.run(self, block_idx, slot, state)
-                mgr.record_free(slot_idx, stream=self.compute_stream)
+                mgr.record_free(slot_idx, stream=caller)
                 next_pos = cursors[id(mgr)]
                 if next_pos < len(indices):
                     next_idx = indices[next_pos]
                     cursors[id(mgr)] = next_pos + 1
                     _prefetch(mgr, slot_idx, next_pos, indices)
                     assigned[next_idx] = (indices, mgr, slot_idx)
-            return state
-        finally:
+        except BaseException:
             self.reset_offload_managers()
+            raise
+        # Device free events also protect slots across successive denoising steps.
+        if self.config.get("moe_backend") not in ("grouped", "torch"):
+            self.reset_offload_managers()
+        return state
 
 
 class Magi2OffloadTransformerInfer(_Magi2TwoFamilyOffloadMixin, Magi2TransformerInfer):

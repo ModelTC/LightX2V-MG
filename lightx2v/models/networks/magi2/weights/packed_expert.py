@@ -4,6 +4,9 @@
 import numpy as np
 import torch
 
+from lightx2v.common.ops.tensor.tensor import DefaultTensor
+from lightx2v.common.ops.utils import resolve_block_name
+
 # Per tile, two BF16 words become two sign/mantissa bytes and a shared exponent byte.
 TILE = 128 * 1024**2
 BASE = 109
@@ -56,3 +59,29 @@ class PackedExpert:
                 dst.copy_(blob[0], non_blocking=True)
             else:
                 decode(blob, dst.view(torch.int16))
+
+
+class Magi2ExpertWeight(DefaultTensor):
+    """Reserve rank-local CPU storage before checkpoint reads fill the NUMA node."""
+
+    def reserve(self, shape, *, pack):
+        self.storage = PackedExpert(shape) if pack else torch.empty(shape, dtype=torch.bfloat16, device="cpu", pin_memory=True)
+
+    def _create_cpu_pin_tensor(self, tensor):
+        if not hasattr(self, "storage"):
+            return super()._create_cpu_pin_tensor(tensor)
+        storage = self.storage
+        del self.storage
+        if isinstance(storage, PackedExpert):
+            return storage.encode(tensor)
+        if tensor.shape != storage.shape or tensor.dtype != storage.dtype:
+            raise ValueError(f"{self.tensor_name}: expected {storage.shape} {storage.dtype}, got {tensor.shape} {tensor.dtype}")
+        return storage.copy_(tensor)
+
+    def load_state_dict(self, destination, block_index, adapter_block_index=None):
+        source = destination[resolve_block_name(self.tensor_name, block_index)]
+        if isinstance(source, PackedExpert):
+            source.copy_to(self.tensor_cuda_buffer)
+            self.tensor = self.tensor_cuda_buffer
+        else:
+            self.tensor = self.tensor_cuda_buffer.copy_(source, non_blocking=True)

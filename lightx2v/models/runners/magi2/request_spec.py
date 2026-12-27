@@ -59,29 +59,8 @@ MAGI2_OFFICIAL_COMMON = {
 
 OFFICIAL_REQUEST = COMMON | without(VIDEO_OUTPUT, "num_frames") | MAGI2_OFFICIAL_COMMON
 
-BASE_INPUTS = {
-    **COMMON,
-    "prompt": PROMPT["prompt"],
-    "size": VIDEO["size"],
-    "seconds": Argument(type=float, gt=0, input_info_default=10.0, help="Duration in seconds, rounded up to the VAE frame grid."),
-    "infer_steps": Argument(type=int, gt=0, strict=True, input_info_default=16, help="Joint audio/video Euler steps."),
-    "reference_groups": Argument(type=list[dict[str, str]], input_info_default=[], help="Ordered reference images, videos and audio tracks as a JSON list."),
-}
-
-
-class Magi2Spec(MultiTaskSpec):
-    def get_arguments(self, config, task):
-        variant = config.get("model_variant")
-        if variant is None:
-            return super().get_arguments(config, task)
-        args = BASE_INPUTS if variant == "base" else VIDEO | MAGI2_PREVIEW_COMMON
-        if task == "i2av":
-            return dict(args, image_path=self.tasks[task]["image_path"])
-        return dict(args)
-
-
 SPECS = {
-    "magi2": Magi2Spec(
+    "magi2": MultiTaskSpec(
         {
             "t2av": dict(OFFICIAL_REQUEST),
             "i2av": dict(

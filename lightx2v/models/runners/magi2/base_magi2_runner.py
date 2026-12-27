@@ -67,11 +67,11 @@ class Magi2BaseRunner(BaseRunner):
 
     def __init__(self, config: dict) -> None:
         super().__init__(config)
-        self.param_dtype = torch.bfloat16 if "model_variant" in config else GET_DTYPE()
+        self.param_dtype = GET_DTYPE()
         if self.param_dtype != torch.bfloat16:
             raise ValueError(f"MAGI-2 requires DTYPE=BF16, got {self.param_dtype}")
 
-        torch.set_float32_matmul_precision("highest" if config.get("model_variant") == "base" else "high")
+        torch.set_float32_matmul_precision("highest" if config["model_cls"] == "magi2" and config.get("moe_backend") in ("grouped", "torch") else "high")
         self.device = torch.device(AI_DEVICE, int(torch_device_module.current_device()))
         self.world_size = dist.get_world_size() if dist.is_initialized() else 1
         self.global_rank = dist.get_rank() if dist.is_initialized() else 0
@@ -127,7 +127,7 @@ class Magi2BaseRunner(BaseRunner):
             self.cfg_rank = 0
 
         sp_size = 1 if self.sp_group is None else dist.get_world_size(self.sp_group)
-        ep_size = int(self.config.get("ep_size", (self.config.get("parallel") or {}).get("ep_size", sp_size)))
+        ep_size = int((self.config.get("parallel") or {}).get("ep_size", sp_size))
         if ep_size == 1:
             self.ep_group = None
         elif ep_size == sp_size:
@@ -228,7 +228,7 @@ class Magi2BaseRunner(BaseRunner):
 
     @staticmethod
     def _clear_runtime_caches():
-        from lightx2v.models.networks.magi2.kernels import clear_magi2_runtime_caches
+        from lightx2v.models.networks.magi2.ops import clear_magi2_runtime_caches
 
         clear_magi2_runtime_caches()
 

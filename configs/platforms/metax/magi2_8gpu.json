@@ -1,5 +1,4 @@
 {
-  "model_variant": "base",
   "cpu_offload": true,
   "offload_granularity": "block",
   "pin_cpu_memory": false,
@@ -8,7 +7,7 @@
   "magi2_block_resident_gb": 56,
   "text_encoder_cpu_offload": true,
   "vae_cpu_offload": true,
-  "video_decoder": "turbo",
+  "vae_decode_parallel": false,
   "feature_caching": "NoCaching",
   "use_compile": false,
   "warmup": false,
@@ -19,6 +18,7 @@
     "seq_p_attn_type": "ulysses"
   },
   "request_defaults": {
+    "video_decoder": "turbo",
     "size": [720, 1280],
     "seconds": 1.0,
     "infer_steps": 16,

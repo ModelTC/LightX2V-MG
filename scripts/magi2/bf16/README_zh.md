@@ -2,29 +2,35 @@
 
 [English](README.md) | [简体中文](README_zh.md)
 
-此目录下的配置和脚本使用 PyTorch 模块。请保留 JSON 中的 `model_variant`，以选择对应的权重布局和请求参数。省略该字段会使用 [MG 的 WeightModule 实现](../README_zh.md)，包括原有量化和缓存配置。
+正式版和 Preview 共用 [WeightModule 加载与推理框架](../README_zh.md)。从旧配置迁移时，先按下面的表更新启动命令，再删除 JSON 中的 `model_variant`。
+
+| 旧配置 | 启动参数 | JSON 变更 |
+|---|---|---|
+| `base` | `--model_cls magi2` | 保留 `moe_backend`，之前未指定时设为 `torch`。设 `vae_decode_parallel=false`，将 `video_decoder` 移入 `request_defaults` |
+| `preview` | `--model_cls magi2-preview` | 设 `moe_backend=grouped`，将 `ep_size` 和 `magi2_overlap_ep` 分别移至 `parallel.ep_size` 和 `parallel.overlap_ep`。若需原阶段常驻预算，保留 `magi2_resident_budget_gb=24` |
+
+原有未指定 `model_variant` 的 H100 和 RTX 5090 配置可继续使用。保留现有量化和缓存设置。
 
 ## MAGI-2 正式版
 
-先完成[环境安装](../../../docs/ZH_CN/source/getting_started/quickstart.md)。以下示例使用单机 8 张 H100 80 GB、2 TiB 主机内存、PyTorch 2.11、FlashAttention 2 和 `transformers==5.17.0`。安装与 PyTorch 和 CUDA 匹配的 `flash-attn`，并准备 `av` 和 `imageio-ffmpeg`。正式版与 Preview 都使用 `--model_cls magi2`。正式版配置选择 `model_variant=base`。
+先完成[环境安装](../../../docs/ZH_CN/source/getting_started/quickstart.md)。以下示例使用单机 8 张 H100 80 GB、2 TiB 主机内存、PyTorch 2.11、FlashAttention 2 和 `transformers==5.17.0`。安装与 PyTorch 和 CUDA 匹配的 `flash-attn`，并准备 `av` 和 `imageio-ffmpeg`。
 
-```bash
-hf download sand-ai/MAGI-2 --local-dir /path/to/MAGI-2
-hf download Qwen/Qwen3.5-27B --local-dir /path/to/MAGI-2/text_encoder
-hf download Wan-AI/Wan2.2-TI2V-5B Wan2.2_VAE.pth --local-dir /path/to/MAGI-2/vae
-hf download earlab/EAR_VAE pretrained_weight/ear_vae_44k.pyt --local-dir /path/to/MAGI-2/ear_vae
-```
+按[正式版下载说明](../README_zh.md#下载权重)准备权重。
 
 将脚本的 `lightx2v_path` 和 `model_path` 分别指向仓库及包含 `base/`、`turbo_vae/`、`vae/`、`ear_vae/` 和 `text_encoder/` 的目录。可用软链接复用已有权重。配置文件也支持分别指定各组件的路径。
 
 [8 卡配置](../../../configs/magi2/magi2_8gpu.json) 使用 Ulysses SP8 和 EP8，同一组卡同时切分序列和专家头。每卡的主干权重仍超过 80 GB，请保留 `cpu_offload=true`、`offload_granularity=block` 及 `pin_cpu_memory=true`，以双缓冲预取下一层。文本编码器和 VAE 独立卸载。可单独关闭 `use_compile` 或 `warmup`，复核 eager 精度时将两项均设为 `false`。主干使用 BF16，门控、路由、归一化和 Euler 更新按模型定义使用 FP32。
 
+启动器默认使用 H100 配置。以下命令用 `--config_json` 选择多平台 BF16 配置，命令行参数会覆盖脚本中的默认值。
+
 ```bash
-bash scripts/magi2/modules/run_magi2_t2av_8gpu.sh
-bash scripts/magi2/modules/run_magi2_i2av_8gpu.sh
+bash scripts/magi2/run_magi2_t2av_8gpu.sh --config_json configs/magi2/magi2_8gpu.json --seconds 1
+bash scripts/magi2/run_magi2_i2av_8gpu.sh --config_json configs/magi2/magi2_8gpu.json --seconds 2
 ```
 
 输出在 `save_results/`。示例用 16 步生成 720p 音视频，文生示例请求 1 秒，图生示例请求 2 秒。可调整 `--seconds` 和 `--size 高 宽`。支持 720×1280、1280×720、832×1120、1120×832、960×960、640×1472。总帧数向上对齐为 4n−2，末帧复制一次，25 fps，44.1 kHz 双声道。保存 MP4 时使用 H.264（CRF 17、medium、无 B 帧），音轨保留视频时长内的完整 AAC 包。要使用原始 Wan 解码器，可设 `video_decoder=wan`。
+
+对齐旧版 BF16 结果时请保留 `vae_decode_parallel=false`。并行解码会改变 Wan 编码、Turbo 反归一化与像素取整方式，保存 MP4 时也会保留最后一个音频包。
 
 ### 沐曦 C500
 
@@ -52,20 +58,20 @@ MLU590 的单机正式版和 Preview 请参阅 [MLU 配置](../../platforms/mlu/
 ### 服务和参考素材
 
 ```bash
-bash scripts/magi2/modules/server/start_server_8gpu.sh
+bash scripts/magi2/server/start_server_8gpu.sh --config_json configs/magi2/magi2_8gpu.json --host 127.0.0.1
 ```
 
 另开终端提交请求。客户端输出任务 ID。所有媒体路径都需要服务端可读。服务仅监听本机，限可信用户使用。
 
 ```bash
-client=scripts/magi2/modules/server/post_magi2.py
-id=$(python "$client" --prompt "A dog running along a beach at sunset, with the sound of waves." --output dog.mp4)
+client=scripts/magi2/server/post_magi2_t2av.py
+id=$(python "$client" --seconds 2 --prompt "A dog running along a beach at sunset, with the sound of waves." --output dog.mp4)
 curl "http://127.0.0.1:8000/v1/tasks/$id/status"
 # After completion
 curl -f "http://127.0.0.1:8000/v1/tasks/$id/result" -o dog.mp4
 
-python "$client" --prompt "The scene comes to life, with gentle camera motion." --image "$PWD/assets/inputs/imgs/img_0.jpg" --output image.mp4
-python "$client" --prompt "A close-up of ref_1." --reference-groups '[{"image_path":"/path/to/reference.jpg"}]' --output ref.mp4
+python "$client" --seconds 2 --prompt "The scene comes to life, with gentle camera motion." --image "$PWD/assets/inputs/imgs/img_0.jpg" --output image.mp4
+python "$client" --seconds 2 --prompt "A close-up of ref_1." --reference-groups '[{"image_path":"/path/to/reference.jpg"}]' --output ref.mp4
 ```
 
 `--image` 固定图生视频的首帧。`--reference-groups`（推理 CLI 为 `--reference_groups`）传 JSON 数组，按顺序对应 `ref_1`、`ref_2` 等。每项可为 `image_path`、`audio_path` 或 `video_path`，视频可附带 `audio_path`。将音频和视频设为同一个路径即可使用视频自带音轨。
@@ -81,7 +87,7 @@ vllm serve Qwen/Qwen3.5-27B --port 8080 --api-key local --max-model-len 32768
 ```bash
 export MAGI2_PE_API_KEY=local MAGI2_PE_BASE_URL=http://127.0.0.1:8080/v1 MAGI2_PE_MODEL=Qwen/Qwen3.5-27B
 prompt=$(cd /path/to/MAGI-2-main && python -c 'from inference.prompt_enhancement.enhancer import enhance_prompt; print(enhance_prompt("A dog runs along the beach", None))')
-python scripts/magi2/modules/server/post_magi2.py --prompt "$prompt" --output enhanced.mp4
+python scripts/magi2/server/post_magi2_t2av.py --seconds 2 --prompt "$prompt" --output enhanced.mp4
 ```
 
 ## MAGI-2 Preview
@@ -102,27 +108,27 @@ hf download sand-ai/MAGI-2-preview --local-dir /path/to/MAGI-2-preview
 
 | 任务 | 脚本 | 配置文件 |
 | --- | --- | --- |
-| 文生音视频（`t2av`） | [run_magi2_preview_t2av_8gpu.sh](run_magi2_preview_t2av_8gpu.sh) | [magi2_preview_8gpu_cfg2_sp4_ep4.json](../../../configs/magi2/magi2_preview_8gpu_cfg2_sp4_ep4.json) |
-| 图文生音视频（`i2av`） | [run_magi2_preview_i2av_8gpu.sh](run_magi2_preview_i2av_8gpu.sh) | [magi2_preview_8gpu_cfg2_sp4_ep4.json](../../../configs/magi2/magi2_preview_8gpu_cfg2_sp4_ep4.json) |
+| 文生音视频（`t2av`） | [run_magi2_preview_t2av_8gpu.sh](../../magi2_preview/run_magi2_preview_t2av_8gpu.sh) | [magi2_preview_8gpu_cfg2_sp4_ep4.json](../../../configs/magi2/magi2_preview_8gpu_cfg2_sp4_ep4.json) |
+| 图文生音视频（`i2av`） | [run_magi2_preview_i2av_8gpu.sh](../../magi2_preview/run_magi2_preview_i2av_8gpu.sh) | [magi2_preview_8gpu_cfg2_sp4_ep4.json](../../../configs/magi2/magi2_preview_8gpu_cfg2_sp4_ep4.json) |
 
 ```bash
-bash scripts/magi2/modules/run_magi2_preview_t2av_8gpu.sh
-bash scripts/magi2/modules/run_magi2_preview_i2av_8gpu.sh
+bash scripts/magi2_preview/run_magi2_preview_t2av_8gpu.sh --config_json configs/magi2/magi2_preview_8gpu_cfg2_sp4_ep4.json
+bash scripts/magi2_preview/run_magi2_preview_i2av_8gpu.sh --config_json configs/magi2/magi2_preview_8gpu_cfg2_sp4_ep4.json
 ```
 
-在脚本中修改提示词、输入图片路径、`seed` 与输出路径，在 `--config_json` 指定的 JSON 中修改推理参数。80 GB 显存下运行需保留 `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`（已在 `scripts/base/base.sh` 中默认导出）。
+在命令末尾追加 `--prompt`、`--image_path`、`--seed` 或 `--save_result_path` 可覆盖脚本中的默认值。80 GB 显存下运行需保留 `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`（已在 `scripts/base/base.sh` 中默认导出）。
 
 ### 服务与请求
 
-修改 [start_server_preview_8gpu.sh](server/start_server_preview_8gpu.sh) 中的 `lightx2v_path` 和 `model_path` 后，启动 8 卡 HTTP 服务：
+修改 [start_server_preview_8gpu.sh](../../magi2_preview/server/start_server_preview_8gpu.sh) 中的 `lightx2v_path` 和 `model_path` 后，启动 8 卡 HTTP 服务：
 
 ```bash
-bash scripts/magi2/modules/server/start_server_preview_8gpu.sh
+bash scripts/magi2_preview/server/start_server_preview_8gpu.sh --config_json configs/magi2/magi2_preview_8gpu_cfg2_sp4_ep4.json
 ```
 
-提交 `t2av` 或 `i2av` 请求：
+提交 `t2av` 或 `i2av` 请求时，可选用 `--infer-steps`、`--refiner-steps`、`--size 高 宽` 和 `--no-refiner` 覆盖服务端默认值。
 
 ```bash
-python scripts/magi2/modules/server/post_t2av.py --output ./magi2_t2av.mp4
-python scripts/magi2/modules/server/post_i2av.py --image assets/inputs/imgs/img_0.jpg --output ./magi2_i2av.mp4
+python scripts/magi2_preview/server/post_t2av.py --output ./magi2_t2av.mp4
+python scripts/magi2_preview/server/post_i2av.py --image assets/inputs/imgs/img_0.jpg --output ./magi2_i2av.mp4
 ```

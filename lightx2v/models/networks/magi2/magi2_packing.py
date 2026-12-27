@@ -203,6 +203,17 @@ def build_multimodal_coords(
     return coords
 
 
+class ModalityOrder:
+    """Local sequence order for RoPE, contiguous modality groups for stacked projections."""
+
+    def __init__(self, ids, rows):
+        self.ids = ids
+        groups = [rows[kind] for kind in (MAGI2_MODALITY_VIDEO, MAGI2_MODALITY_AUDIO, MAGI2_MODALITY_TEXT)]
+        self.perm = torch.cat(groups)
+        self.inv_perm = torch.argsort(self.perm)
+        self.sizes = [len(group) for group in groups]
+
+
 class Magi2OfficialSequence:
     """Pre-packed multimodal sequence for one official MAGI-2 request (zero syncs inside denoising loop).
 
@@ -307,6 +318,17 @@ class Magi2OfficialSequence:
         self._a_src_hi = min(self.A, self.local_end - a_global_lo)
 
         self._valid_local_end = self.plan.local_real_len
+        self.order = None
+        self.rope = None
+        self._time_embeddings = None
+
+    def prepare_timesteps(self, scheduler):
+        # All generated rows of a modality share a timestep except the fixed first frame.
+        times = torch.stack((scheduler.video_ts, scheduler.audio_ts)).to(self.device)
+        self._time_embeddings = sinusoidal_embedding_1d_scaled(self.time_channel_dim, times.flatten()).view(2, times.size(1), -1)
+        self._features = self.local_static_x.new_zeros((self.local_len, self.time_channel_dim))
+        self._features[: self._valid_local_end] = self._time_embeddings[0, -1]
+        self._video_start = max(0, self.hw - self.local_start) if scheduler.first_frame_tokens is not None else 0
 
     def copy_step_latents(self, out, video_tokens, audio_tokens):
         """Copy only the generated rows owned by this sequence-parallel rank."""
@@ -322,8 +344,17 @@ class Magi2OfficialSequence:
         video_t_per_frame: torch.Tensor,
         audio_tokens: torch.Tensor | None,
         audio_t: float,
+        step_idx: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Build `(x_local [s, 64], time_features_local [s, time_channel_dim])` for one step."""
+        if self._time_embeddings is not None and step_idx is not None:
+            self.copy_step_latents(self.local_static_x, video_tokens, audio_tokens)
+            if self._v_dst_hi > self._video_start:
+                self._features[self._video_start : self._v_dst_hi] = self._time_embeddings[0, step_idx]
+            if self._a_dst_hi > self._a_dst_lo:
+                self._features[self._a_dst_lo : self._a_dst_hi] = self._time_embeddings[1, step_idx]
+            return self.local_static_x, self._features
+
         x_local = self.local_static_x.clone()
         self.copy_step_latents(x_local, video_tokens, audio_tokens)
         raw_t = torch.zeros(self.local_len, dtype=torch.float32, device=self.device)

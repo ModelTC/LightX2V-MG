@@ -4,9 +4,12 @@
 from __future__ import annotations
 
 import torch
+import torch.distributed as dist
 
 from lightx2v.common.modules.weight_module import WeightModule
-from lightx2v.models.networks.magi2.kernels import cached_modality_runs, magi2_modality_fp8_linear_op, magi2_modality_linear_op
+from lightx2v.common.ops.tensor.tensor import DefaultTensor
+from lightx2v.models.networks.magi2.ops import magi2_modality_linear_op
+from lightx2v.models.networks.magi2.packing import cached_modality_runs
 from lightx2v.utils.registry_factory import (
     MM_WEIGHT_REGISTER,
     RMS_WEIGHT_REGISTER,
@@ -198,11 +201,15 @@ class Magi2ModalityLinearWeights(WeightModule):
             linears = self.linears if self.linear is None else (self.linear,)
             qmax = getattr(linears[0], "fp8_activation_qmax", None)
             if qmax is not None and all(mm.fp8_accum_dtype == torch.float16 and mm.fp8_activation_qmax == qmax and not mm.has_lora_branch for mm in linears):
+                from ..kernels import magi2_modality_fp8_linear_op
+
                 return magi2_modality_fp8_linear_op(x, self.actual_weights, self.fp8_scales, modality_ids, qmax)
         if self.linear is not None:
             return self._apply_mm(self.linear, x)
         assert self.linears is not None and modality_ids is not None
         if self.fp8_triton and not any(mm.has_lora_branch for mm in self.linears):
+            from ..kernels import magi2_modality_fp8_linear_op
+
             return magi2_modality_fp8_linear_op(x, self.actual_weights, self.fp8_scales, modality_ids)
         if all(is_plain_floating_mm(mm) for mm in self.linears):
             return magi2_modality_linear_op(x, [mm._get_actual_weight() for mm in self.linears], modality_ids)
@@ -219,6 +226,28 @@ class Magi2ModalityLinearWeights(WeightModule):
         return out
 
 
+class Magi2LinearWeight(DefaultTensor):
+    """Checkpoint-order linear, optionally row-sharded across the SP group."""
+
+    group = None
+
+    def matrix(self) -> torch.Tensor:
+        if self.group is None:
+            return self.tensor
+        rows, width = self.tensor.shape
+        weight = self.tensor.new_empty((rows * dist.get_world_size(self.group), width))
+        dist.all_gather_into_tensor(weight, self.tensor, group=self.group)
+        return weight
+
+
+def make_block_linear(config, weight_name, *, stacked, create_cuda_buffer=False, **kwargs):
+    if stacked:
+        return Magi2LinearWeight(weight_name, create_cuda_buffer=create_cuda_buffer)
+    if kwargs:
+        return Magi2ModalityLinearWeights(config, weight_name, create_cuda_buffer=create_cuda_buffer, **kwargs)
+    return make_mm_weight(config, weight_name, create_cuda_buffer=create_cuda_buffer)
+
+
 class Magi2DenseMLPWeights(WeightModule):
     """Dense SwiGLU7 MLP weights (used in MM layers of official/preview MAGI-2 and all Refiner layers)."""
 
@@ -230,6 +259,7 @@ class Magi2DenseMLPWeights(WeightModule):
         intermediate_size: int,
         hidden_size: int,
         num_modality: int,
+        stacked: bool = False,
         create_cuda_buffer: bool = False,
     ) -> None:
         super().__init__()
@@ -237,9 +267,10 @@ class Magi2DenseMLPWeights(WeightModule):
         self.add_module("pre_norm", make_fp32_rms_weight(f"{prefix}.pre_norm.weight", create_cuda_buffer=create_cuda_buffer))
         self.add_module(
             "up_gate_proj",
-            Magi2ModalityLinearWeights(
+            make_block_linear(
                 config,
                 f"{prefix}.up_gate_proj.weight",
+                stacked=stacked,
                 out_features=2 * intermediate_size,
                 num_modality=num_modality,
                 create_cuda_buffer=create_cuda_buffer,
@@ -247,9 +278,10 @@ class Magi2DenseMLPWeights(WeightModule):
         )
         self.add_module(
             "down_proj",
-            Magi2ModalityLinearWeights(
+            make_block_linear(
                 config,
                 f"{prefix}.down_proj.weight",
+                stacked=stacked,
                 out_features=hidden_size,
                 num_modality=num_modality,
                 create_cuda_buffer=create_cuda_buffer,
@@ -260,7 +292,7 @@ class Magi2DenseMLPWeights(WeightModule):
 class Magi2MultiHeadMoEWeights(WeightModule):
     """EP-sharded Multi-Head MoE router and expert tensor weights."""
 
-    def __init__(self, prefix: str, *, create_cuda_buffer: bool = False, fp8: bool = False) -> None:
+    def __init__(self, prefix: str, *, create_cuda_buffer: bool = False, fp8: bool = False, reserve_experts: bool = False) -> None:
         super().__init__()
         self.fp8 = fp8
         if fp8:
@@ -268,8 +300,14 @@ class Magi2MultiHeadMoEWeights(WeightModule):
             self.register_parameter("w2_scale", make_tensor_weight(f"{prefix}.experts.w2_scale", create_cuda_buffer=create_cuda_buffer))
         self.register_parameter("router_gate", make_tensor_weight(f"{prefix}.router.gate", create_cuda_buffer=create_cuda_buffer))
         self.register_parameter("router_expert_bias", make_tensor_weight(f"{prefix}.router.expert_bias", create_cuda_buffer=create_cuda_buffer))
-        self.register_parameter("experts_w13", make_tensor_weight(f"{prefix}.experts.w13_weight", create_cuda_buffer=create_cuda_buffer))
-        self.register_parameter("experts_w2", make_tensor_weight(f"{prefix}.experts.w2", create_cuda_buffer=create_cuda_buffer))
+        if reserve_experts:
+            from .packed_expert import Magi2ExpertWeight
+
+            expert_weight = Magi2ExpertWeight
+        else:
+            expert_weight = make_tensor_weight
+        self.register_parameter("experts_w13", expert_weight(f"{prefix}.experts.w13_weight", create_cuda_buffer=create_cuda_buffer))
+        self.register_parameter("experts_w2", expert_weight(f"{prefix}.experts.w2", create_cuda_buffer=create_cuda_buffer))
 
 
 class Magi2MoEMLPWeights(WeightModule):
@@ -285,6 +323,7 @@ class Magi2MoEMLPWeights(WeightModule):
         num_modality: int,
         shared_inter: int,
         modality_inter: int,
+        stacked: bool = False,
         create_cuda_buffer: bool = False,
     ) -> None:
         super().__init__()
@@ -293,25 +332,26 @@ class Magi2MoEMLPWeights(WeightModule):
         self.add_module("pre_norm", make_fp32_rms_weight(f"{prefix}.pre_norm.weight", create_cuda_buffer=create_cuda_buffer))
         self.add_module(
             "split_linear",
-            make_mm_weight(config, f"{prefix}.split_linear.weight", None, create_cuda_buffer=create_cuda_buffer),
+            make_block_linear(config, f"{prefix}.split_linear.weight", stacked=stacked, create_cuda_buffer=create_cuda_buffer),
         )
         self.add_module(
             "merge_linear",
-            make_mm_weight(config, f"{prefix}.merge_linear.weight", None, create_cuda_buffer=create_cuda_buffer),
+            make_block_linear(config, f"{prefix}.merge_linear.weight", stacked=stacked, create_cuda_buffer=create_cuda_buffer),
         )
         self.add_module(
             "shared_expert_fc1",
-            make_mm_weight(config, f"{prefix}.shared_expert_fc1.weight", None, create_cuda_buffer=create_cuda_buffer),
+            make_block_linear(config, f"{prefix}.shared_expert_fc1.weight", stacked=stacked, create_cuda_buffer=create_cuda_buffer),
         )
         self.add_module(
             "shared_expert_fc2",
-            make_mm_weight(config, f"{prefix}.shared_expert_fc2.weight", None, create_cuda_buffer=create_cuda_buffer),
+            make_block_linear(config, f"{prefix}.shared_expert_fc2.weight", stacked=stacked, create_cuda_buffer=create_cuda_buffer),
         )
         self.add_module(
             "modality_specific_shared_expert_fc1",
-            Magi2ModalityLinearWeights(
+            make_block_linear(
                 config,
                 f"{prefix}.modality_specific_shared_expert_fc1.weight",
+                stacked=stacked,
                 out_features=2 * modality_inter,
                 num_modality=num_modality,
                 create_cuda_buffer=create_cuda_buffer,
@@ -319,12 +359,21 @@ class Magi2MoEMLPWeights(WeightModule):
         )
         self.add_module(
             "modality_specific_shared_expert_fc2",
-            Magi2ModalityLinearWeights(
+            make_block_linear(
                 config,
                 f"{prefix}.modality_specific_shared_expert_fc2.weight",
+                stacked=stacked,
                 out_features=hidden_size,
                 num_modality=num_modality,
                 create_cuda_buffer=create_cuda_buffer,
             ),
         )
-        self.add_module("moe_mlp", Magi2MultiHeadMoEWeights(f"{prefix}.moe_mlp", create_cuda_buffer=create_cuda_buffer, fp8=config.get("dit_quant_scheme") in ("fp8-triton", "fp8-f16-accum")))
+        self.add_module(
+            "moe_mlp",
+            Magi2MultiHeadMoEWeights(
+                f"{prefix}.moe_mlp",
+                create_cuda_buffer=create_cuda_buffer,
+                reserve_experts=stacked and (config.get("magi2_pack_experts") or config.get("magi2_preallocate_experts")),
+                fp8=config.get("dit_quant_scheme") in ("fp8-triton", "fp8-f16-accum"),
+            ),
+        )

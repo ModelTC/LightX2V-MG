@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import sys
+from collections.abc import Sequence
+
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
@@ -12,16 +15,19 @@ from lightx2v_platform.ops.attn import torch_attention
 from lightx2v_platform.ops.attn.flash_attention import clear_attention_cache, flash_attention, get_sparse_attention
 from lightx2v_platform.ops.mm import qkvg
 from lightx2v_platform.ops.moe.routed import ROUTE_NORM_EPS, clear_moe_cache, get_grouped_moe, get_ranked_moe
-from lightx2v_platform.ops.norm import get_mhc, mhc
+from lightx2v_platform.ops.norm import get_mhc, get_unscaled_rms, mhc
 from lightx2v_platform.ops.norm.rms_norm import apply_modality_rms_norm
 from lightx2v_platform.ops.rope.qknorm_rope import qknorm_rope_pack
 from lightx2v_platform.ops.utils.staging import clear_staging_buffers, staging_buffer
 
-from ..packing import _get_process_group, cached_modality_runs, clear_modality_cache
+from .packing import _get_process_group, cached_modality_runs, clear_modality_cache
 
 
 def clear_magi2_runtime_caches() -> None:
     """Release cached staging buffers, fused weight copies, and tensor metadata caches."""
+    cuda_ops = sys.modules.get(f"{__package__}.kernels")
+    if cuda_ops is not None:
+        cuda_ops.clear_magi2_runtime_caches()
     clear_staging_buffers()
     clear_moe_cache()
     clear_attention_cache()
@@ -50,36 +56,35 @@ def _magi2_swiglu7_interleaved_fake(x: torch.Tensor) -> torch.Tensor:
 swiglu7_interleaved = magi2_swiglu7_interleaved_op
 
 
-@torch.library.custom_op("lightx2v_magi2::modality_linear", mutates_args=())
+@torch.library.custom_op("lightx2v::magi2_modality_linear", mutates_args=())
 def magi2_modality_linear_op(
     x: torch.Tensor,
-    weight: torch.Tensor,
+    weights: Sequence[torch.Tensor],
     modality_ids: torch.Tensor,
-    num_modality: int,
-    out_features: int,
 ) -> torch.Tensor:
-    x = x.to(weight.dtype)
-    if num_modality == 1:
-        return F.linear(x, weight)
-    weight_3d = weight.view(num_modality, out_features, weight.shape[1])
+    w0 = weights[0]
+    if x.dtype != w0.dtype:
+        x = x.to(w0.dtype)
+    if len(weights) == 1:
+        return torch.mm(x, w0)
     runs = cached_modality_runs(modality_ids)
     if len(runs) == 1:
-        return F.linear(x, weight_3d[runs[0][2]])
-    out = x.new_empty((*x.shape[:-1], out_features))
+        # Single-modality SP rank (e.g. ranks 0..6 in 10s SP8): zero-copy single GEMM.
+        return torch.mm(x, weights[runs[0][2]])
+    out = x.new_empty((*x.shape[:-1], w0.shape[1]))
     for start, count, modality in runs:
-        out[start : start + count] = F.linear(x.narrow(0, start, count), weight_3d[modality])
+        torch.mm(x.narrow(0, start, count), weights[modality], out=out.narrow(0, start, count))
     return out
 
 
 @magi2_modality_linear_op.register_fake
 def _magi2_modality_linear_fake(
     x: torch.Tensor,
-    weight: torch.Tensor,
+    weights: Sequence[torch.Tensor],
     modality_ids: torch.Tensor,
-    num_modality: int,
-    out_features: int,
 ) -> torch.Tensor:
-    return x.new_empty((*x.shape[:-1], out_features), dtype=weight.dtype)
+    w0 = weights[0]
+    return x.new_empty((*x.shape[:-1], w0.shape[1]), dtype=w0.dtype)
 
 
 def _mh_moe_torch_fallback(
@@ -151,8 +156,8 @@ def magi2_ep_moe_overlapped_op(
     merge_weight: torch.Tensor,
     shared_fc1_weight: torch.Tensor,
     shared_fc2_weight: torch.Tensor,
-    mod_fc1_weight: torch.Tensor,
-    mod_fc2_weight: torch.Tensor,
+    mod_fc1_weights: Sequence[torch.Tensor],
+    mod_fc2_weights: Sequence[torch.Tensor],
     num_heads: int,
     local_num_heads: int,
     num_experts: int,
@@ -160,14 +165,12 @@ def magi2_ep_moe_overlapped_op(
     route_scale: float,
     route_norm: bool,
     score_func: str,
-    num_modality: int,
-    modality_inter: int,
     ep_group_key: int,
     overlap_ep: bool,
 ) -> torch.Tensor:
     ep_group = _get_process_group(ep_group_key)
     ep_size = 1 if ep_group is None else dist.get_world_size(ep_group)
-    num_tokens, hidden_size = h_norm.shape
+    num_tokens = h_norm.shape[0]
     moe_hidden = moe_in.shape[1]
     head_dim = moe_hidden // num_heads
 
@@ -182,7 +185,7 @@ def magi2_ep_moe_overlapped_op(
         owned = moe_in.view(num_tokens, local_num_heads, head_dim)
 
     # The two shared experts overlap dispatch and the return transfer, respectively.
-    agnostic = F.linear(swiglu7_interleaved(F.linear(h_norm.to(shared_fc1_weight.dtype), shared_fc1_weight)), shared_fc2_weight)
+    agnostic = torch.mm(swiglu7_interleaved(torch.mm(h_norm.to(shared_fc1_weight.dtype), shared_fc1_weight)), shared_fc2_weight)
     if ep_size > 1 and overlap_ep:
         dispatch.wait()
 
@@ -196,17 +199,15 @@ def magi2_ep_moe_overlapped_op(
         returned = staging_buffer(("ep_urecv", ep_group_key), shape, moe_out.dtype, moe_out.device)
         combine = dist.all_to_all_single(returned, moe_out.contiguous().view(shape), group=ep_group, async_op=overlap_ep)
     per_mod = magi2_modality_linear_op(
-        swiglu7_interleaved(magi2_modality_linear_op(h_norm, mod_fc1_weight, modality_ids, num_modality, 2 * modality_inter)),
-        mod_fc2_weight,
+        swiglu7_interleaved(magi2_modality_linear_op(h_norm, mod_fc1_weights, modality_ids)),
+        mod_fc2_weights,
         modality_ids,
-        num_modality,
-        hidden_size,
     )
     if ep_size > 1:
         if overlap_ep:
             combine.wait()
         moe_out = returned.transpose(0, 1)
-    routed = F.linear(moe_out.reshape(num_tokens, moe_hidden).to(merge_weight.dtype), merge_weight)
+    routed = torch.mm(moe_out.reshape(num_tokens, moe_hidden).to(merge_weight.dtype), merge_weight)
     return routed + agnostic + per_mod
 
 
@@ -222,8 +223,8 @@ def _magi2_ep_moe_overlapped_fake(
     merge_weight: torch.Tensor,
     shared_fc1_weight: torch.Tensor,
     shared_fc2_weight: torch.Tensor,
-    mod_fc1_weight: torch.Tensor,
-    mod_fc2_weight: torch.Tensor,
+    mod_fc1_weights: Sequence[torch.Tensor],
+    mod_fc2_weights: Sequence[torch.Tensor],
     num_heads: int,
     local_num_heads: int,
     num_experts: int,
@@ -231,8 +232,6 @@ def _magi2_ep_moe_overlapped_fake(
     route_scale: float,
     route_norm: bool,
     score_func: str,
-    num_modality: int,
-    modality_inter: int,
     ep_group_key: int,
     overlap_ep: bool,
 ) -> torch.Tensor:
@@ -394,7 +393,7 @@ def _fused_sp_out_gate(
 
 
 @torch.library.custom_op("lightx2v_magi2::fa3_sink_attn_qkv", mutates_args=())
-def magi2_fa3_sink_attn_qkv_op(
+def magi2_sink_attn_qkv_op(
     qkv: torch.Tensor,
     gate: torch.Tensor,
     q_norm_w: torch.Tensor,
@@ -422,7 +421,7 @@ def magi2_fa3_sink_attn_qkv_op(
     return _fused_sp_out_gate(out, gate, sp_group)
 
 
-@magi2_fa3_sink_attn_qkv_op.register_fake
+@magi2_sink_attn_qkv_op.register_fake
 def _magi2_fa3_sink_attn_qkv_fake(
     qkv: torch.Tensor,
     gate: torch.Tensor,
@@ -593,3 +592,91 @@ def expert_sum(routed: torch.Tensor, shared: torch.Tensor, specific: torch.Tenso
 @expert_sum.register_fake
 def _expert_sum_fake(routed, shared, specific):
     return torch.empty_like(routed)
+
+
+def unscaled_rms(x, eps=1e-6, *, fused=False):
+    op = get_unscaled_rms(x) if fused else None
+    if op is not None:
+        return op(x, eps)
+    x = x.float()
+    return x * torch.rsqrt(x.square().mean(-1, keepdim=True) + eps)
+
+
+@torch.library.custom_op("lightx2v_magi2::round_bf16", mutates_args=())
+def _round_bf16(x: torch.Tensor) -> torch.Tensor:
+    return x.bfloat16()
+
+
+@_round_bf16.register_fake
+def _round_bf16_fake(x):
+    return torch.empty_like(x, dtype=torch.bfloat16)
+
+
+def _stream_cast(x, dtype):
+    # Inductor can elide a BF16 round trip before the next FP32 projection or reduction.
+    if torch.compiler.is_compiling() and dtype == torch.bfloat16:
+        return _round_bf16(x)
+    return x.to(dtype)
+
+
+def grouped_linear(x, weights, sizes, num_modality):
+    if num_modality == 1:
+        return F.linear(x, weights)
+    out = x.new_empty(len(x), weights.shape[0] // num_modality)
+    for rows, result, weight in zip(x.split(sizes), out.split(sizes), weights.chunk(num_modality)):
+        if len(rows):
+            torch.mm(rows, weight.t(), out=result)
+    return out
+
+
+def grouped_rms(x, norm, sizes, out_dtype=None):
+    normed = unscaled_rms(x, norm.eps)
+    dtype = out_dtype or x.dtype
+    weight = norm.weight
+    if weight.numel() == x.size(-1):
+        return _stream_cast(normed * weight, dtype)
+    out = torch.empty_like(normed, dtype=normed.dtype if torch.compiler.is_compiling() else dtype)
+    for rows, result, scale in zip(normed.split(sizes), out.split(sizes), weight.chunk(len(sizes))):
+        result.copy_(rows * scale)
+    return _stream_cast(out, dtype)
+
+
+def swiglu7(x, fused=False):
+    op = get_swiglu7(x) if fused else None
+    if op is not None:
+        return op(x, interleaved=False)
+    return swiglu7_pair(*x.chunk(2, dim=-1))
+
+
+def grouped_mhc_pre(s, mhc_w, norm, sizes, fused, iterations):
+    n = s.shape[1]
+    flat = unscaled_rms(s.flatten(1), fused=fused)
+    logits = grouped_linear(flat, mhc_w.proj.tensor, sizes, mhc_w.num_modality) + mhc_w.bias.tensor
+    pre, post, residual = logits.split((n, n, n * n), dim=-1)
+    mix = residual.view(len(s), n, n).softmax(dim=-1) + 1e-12
+    weights = _stream_cast(pre.sigmoid(), s.dtype)
+    backend = get_mhc(s) if fused else None
+    if backend is not None:
+        mix, x = backend.mix_streams(s, weights, mix)
+    else:
+        for _ in range(iterations):
+            mix = mix / (mix.sum(-2, keepdim=True) + 1e-12)
+            mix = mix / (mix.sum(-1, keepdim=True) + 1e-12)
+        x = torch.einsum("tn,tnc->tc", weights.float(), s.float())
+    x = grouped_rms(_stream_cast(x, s.dtype), norm, sizes)
+    return x, _stream_cast(2 * post.sigmoid(), s.dtype), _stream_cast(mix, s.dtype)
+
+
+def grouped_mhc_post(s, out, post, mix, fused):
+    backend = get_mhc(s) if fused else None
+    if backend is not None:
+        return backend.merge_streams(s, out, post, mix)
+    spread = torch.einsum("tn,tc->tnc", post.float(), out.float())
+    return _stream_cast(torch.bmm(mix.float(), s.float()) + spread, s.dtype)
+
+
+def rotate(x, rope):
+    sin, cos = rope[:, None].float().chunk(2, dim=-1)
+    half = sin.size(-1)
+    a, b, tail = x.split((half, half, x.size(-1) - 2 * half), dim=-1)
+    return torch.cat((a * cos - b * sin, b * cos + a * sin, tail), dim=-1).bfloat16()

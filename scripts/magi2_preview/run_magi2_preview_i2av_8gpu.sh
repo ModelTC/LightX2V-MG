@@ -14,4 +14,5 @@ torchrun --nproc_per_node=8 -m lightx2v.infer \
   --image_path "$lightx2v_path/assets/inputs/imgs/img_0.jpg" \
   --prompt "Animate the scene smoothly with gentle camera motion and realistic ambient audio." \
   --seed 42 \
-  --save_result_path "$lightx2v_path/save_results/output_magi2_preview_i2av_8gpu.mp4"
+  --save_result_path "$lightx2v_path/save_results/output_magi2_preview_i2av_8gpu.mp4" \
+  "$@"

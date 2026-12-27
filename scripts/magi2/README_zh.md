@@ -6,7 +6,7 @@
 
 ## 多平台推理
 
-原有 H100 和 RTX 5090 配置继续使用 WeightModule。选择[多平台配置](modules/README_zh.md)可用 `--model_cls magi2` 运行正式版（`model_variant=base`）或 Preview（`model_variant=preview`）。两种模型也可使用 [MLU590 启动脚本](../platforms/mlu/MAGI2.md)。
+正式版使用 `--model_cls magi2`，Preview 使用 `--model_cls magi2-preview`。两者都通过 WeightModule 加载权重，详见[多平台 BF16 配置与旧配置迁移](bf16/README_zh.md)和 [MLU590 启动脚本](../platforms/mlu/MAGI2.md)。
 
 ## 下载权重
 
@@ -33,13 +33,13 @@ bash scripts/magi2/server/start_server_8gpu.sh # HTTP 服务
 
 ## 选择配置
 
-将脚本中的 `--config_json` 改为与显卡和权重匹配的配置。用 `--seconds` 设置时长，`--resolution` 选择 540p 或 720p，`--fps` 选择 12.5 或 25。
+在命令末尾追加 `--config_json 配置文件路径` 可覆盖默认配置。用 `--seconds` 设置时长，`--resolution` 选择 540p 或 720p，`--fps` 选择 12.5 或 25。
 
 | GPU | 配置 |
 | --- | --- |
 | H100 80 GB | [BF16](../../configs/magi2/h100/magi2_h100_8gpu_sp8_ep8_offload.json) · [FP8](../../configs/magi2/h100/magi2_h100_8gpu_sp8_ep8_fp8_offload.json) · [FP8 + Sage2](../../configs/magi2/h100/magi2_h100_8gpu_sp8_ep8_fp8_sage_attn2_triton.json) · [FP8 + 稀疏 Sage2](../../configs/magi2/h100/magi2_h100_8gpu_sp8_ep8_fp8_sage_attn2_sparse.json) |
 | RTX 5090 32 GB | [BF16](../../configs/magi2/5090/magi2_5090_8gpu_sp8_ep8_bf16.json) · [FP8](../../configs/magi2/5090/magi2_5090_8gpu_sp8_ep8_fp8.json) · [NVFP4](../../configs/magi2/5090/magi2_5090_8gpu_sp8_ep8_nvfp4.json) |
-| 单卡 240 GB | [BF16 全常驻](../../configs/magi2/magi2_8gpu_sp8_ep8.json) |
+| 8 卡，每卡 240 GB | [BF16 全常驻](../../configs/magi2/magi2_8gpu_sp8_ep8.json) |
 
 稠密 Sage2 需要支持 `return_lse=True` 的 `sageattention`。稀疏 Sage2 默认 `sage2_sparsity=0.8`，可能影响生成质量。
 
