@@ -5,14 +5,18 @@ from __future__ import annotations
 import torch
 import triton
 import triton.language as tl
-from torch.utils.weak import WeakTensorKeyDictionary
 from triton.language.extra.cuda import libdevice
 
 from . import ROUTE_NORM_EPS, SWIGLU7_ALPHA, SWIGLU7_LIMIT, staging_buffer
 from .cuda_kernels import (
+    _GL_BK,
+    _GL_BN,
+    _GL_STAGES,
     _align_scan_kernel,
     _combine_kernel,
     _down_bf16_kernel,
+    _ensure_triton_allocator,
+    _gluon_up_ok,
     _mhc_mix_input_rmsnorm_kernel,
     _mhc_mix_output_kernel,
     _mhc_rmsnorm_proj_kernel,
@@ -21,6 +25,11 @@ from .cuda_kernels import (
     _route_tokens_kernel,
     _unpack_out_gate_kernel,
     _unpack_qkv_kernel,
+    clear_gate_cache,
+    get_gate_bf16x3,
+)
+from .cuda_kernels import (
+    magi2_split_bf16x3 as magi2_split_bf16x3,
 )
 
 try:
@@ -50,24 +59,7 @@ except ImportError:
     _magi_flex_flash_attn_func = None
 
 
-_NUM_SMS_CACHE: dict[int, int] = {}
-_TRITON_ALLOC_SET = False
-_GATE_BF16X3_CACHE = WeakTensorKeyDictionary()
-
-
-def clear_cache():
-    _GATE_BF16X3_CACHE.clear()
-
-
-def _ensure_triton_allocator(device: torch.device) -> int:
-    global _TRITON_ALLOC_SET
-    if not _TRITON_ALLOC_SET:
-        triton.set_allocator(lambda size, align, stream: torch.empty(size, device="cuda", dtype=torch.int8))
-        _TRITON_ALLOC_SET = True
-    idx = device.index if device.index is not None else torch.cuda.current_device()
-    if idx not in _NUM_SMS_CACHE:
-        _NUM_SMS_CACHE[idx] = torch.cuda.get_device_properties(idx).multi_processor_count
-    return _NUM_SMS_CACHE[idx]
+clear_cache = clear_gate_cache
 
 
 @triton.jit
@@ -106,31 +98,6 @@ def swiglu7(x, interleaved=True):
         num_warps=4,
     )
     return out
-
-
-def magi2_split_bf16x3(w: torch.Tensor) -> torch.Tensor:
-    """Split FP32 weight [..] into BF16 [3, ..] such that w == hi + mid + lo to FP32 precision."""
-    w = w.float()
-    hi = w.bfloat16()
-    r = w - hi.float()
-    mid = r.bfloat16()
-    lo = (r - mid.float()).bfloat16()
-    return torch.stack([hi, mid, lo]).contiguous()
-
-
-def get_gate_bf16x3(gate_fp32: torch.Tensor) -> torch.Tensor:
-    """Return cached BF16x3 decomposition of an FP32 router gate parameter."""
-    try:
-        ver = gate_fp32._version
-    except RuntimeError:
-        ver = 0
-    key = (gate_fp32.data_ptr(), ver, tuple(gate_fp32.shape), gate_fp32.device)
-    cached = _GATE_BF16X3_CACHE.get(gate_fp32)
-    if cached is not None and cached[0] == key:
-        return cached[1]
-    gate3 = magi2_split_bf16x3(gate_fp32)
-    _GATE_BF16X3_CACHE[gate_fp32] = (key, gate3)
-    return gate3
 
 
 def magi2_route_tokens(
@@ -451,14 +418,6 @@ if _HAS_GLUON:
         )
 
 
-_GL_BN, _GL_BK, _GL_STAGES = 128, 64, 8
-
-
-def _gluon_up_ok(a: torch.Tensor, w13: torch.Tensor, bm: int) -> bool:
-    k, n2 = a.shape[1], w13.shape[1]
-    return _HAS_GLUON and bm == 128 and a.is_cuda and torch.cuda.get_device_capability(a.device)[0] == 9 and k % _GL_BK == 0 and k <= 512 and n2 % (2 * _GL_BN) == 0
-
-
 def _gluon_up(a, w13, blk_e, npp, h, alpha, limit, bm, num_sms):
     k, n2 = a.shape[1], w13.shape[1]
     stages = 4 if k > 256 else _GL_STAGES
@@ -539,7 +498,7 @@ def magi2_moe_bf16_ranked(
     n2, inter = w13.shape[1], w13.shape[1] // 2
     h = staging_buffer(("moe_h", dev.index), (m_max, inter), torch.bfloat16, dev)
     major = torch.cuda.get_device_capability(dev)[0]
-    if major == 9 and _gluon_up_ok(a, w13, bm):
+    if major == 9 and _gluon_up_ok(a, w13, bm, _HAS_GLUON):
         _gluon_up(a, w13.contiguous(), blk_e, npp, h, alpha, limit, bm, num_sms)
         down_kernel, down_cfg = _down_bf16_kernel, dn_cfg
     elif major == 10:

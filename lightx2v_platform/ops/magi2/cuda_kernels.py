@@ -2,8 +2,65 @@
 
 from __future__ import annotations
 
+import torch
 import triton
 import triton.language as tl
+from torch.utils.weak import WeakTensorKeyDictionary
+
+_NUM_SMS_CACHE: dict[int, int] = {}
+_TRITON_ALLOC_SET = False
+_GATE_BF16X3_CACHE = WeakTensorKeyDictionary()
+
+
+def clear_gate_cache() -> None:
+    _GATE_BF16X3_CACHE.clear()
+
+
+def _ensure_triton_allocator(device: torch.device) -> int:
+    global _TRITON_ALLOC_SET
+    if not _TRITON_ALLOC_SET:
+        triton.set_allocator(lambda size, align, stream: torch.empty(size, device="cuda", dtype=torch.int8))
+        _TRITON_ALLOC_SET = True
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    if idx not in _NUM_SMS_CACHE:
+        _NUM_SMS_CACHE[idx] = torch.cuda.get_device_properties(idx).multi_processor_count
+    return _NUM_SMS_CACHE[idx]
+
+
+def magi2_split_bf16x3(w: torch.Tensor) -> torch.Tensor:
+    """Split FP32 weight [..] into BF16 [3, ..] such that w == hi + mid + lo to FP32 precision."""
+    w = w.float()
+    hi = w.bfloat16()
+    r = w - hi.float()
+    mid = r.bfloat16()
+    lo = (r - mid.float()).bfloat16()
+    return torch.stack([hi, mid, lo]).contiguous()
+
+
+def get_gate_bf16x3(gate_fp32: torch.Tensor) -> torch.Tensor:
+    """Return cached BF16x3 decomposition of an FP32 router gate parameter."""
+    # A graph replay can load different router weights into the same offload slot.
+    if gate_fp32.is_cuda and torch.cuda.is_current_stream_capturing():
+        return magi2_split_bf16x3(gate_fp32)
+    try:
+        ver = gate_fp32._version
+    except RuntimeError:
+        ver = 0
+    key = (gate_fp32.data_ptr(), ver, tuple(gate_fp32.shape), gate_fp32.device)
+    cached = _GATE_BF16X3_CACHE.get(gate_fp32)
+    if cached is not None and cached[0] == key:
+        return cached[1]
+    gate3 = magi2_split_bf16x3(gate_fp32)
+    _GATE_BF16X3_CACHE[gate_fp32] = (key, gate3)
+    return gate3
+
+
+_GL_BN, _GL_BK, _GL_STAGES = 128, 64, 8
+
+
+def _gluon_up_ok(a: torch.Tensor, w13: torch.Tensor, bm: int, has_gluon: bool) -> bool:
+    k, n2 = a.shape[1], w13.shape[1]
+    return has_gluon and bm == 128 and a.is_cuda and torch.cuda.get_device_capability(a.device)[0] == 9 and k % _GL_BK == 0 and k <= 512 and n2 % (2 * _GL_BN) == 0
 
 
 @triton.jit
