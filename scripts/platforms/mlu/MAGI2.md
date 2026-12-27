@@ -12,7 +12,9 @@ Set `MAGI2_MODEL_PATH` to the checkpoint directory. For Preview, edit `lightx2v_
 bash scripts/platforms/mlu/run_magi2_8card.sh
 ```
 
-The 720p, one-second preset reserves 68 GiB per card for weights and prefetch buffers. On MLU590 with SP8 and EP8 this keeps 17 of the 40 blocks resident and streams 84.79 GiB per card per step. For longer clips or less free memory, reduce `magi2_block_resident_gb`. Set it to `0` to stream all blocks.
+The 720p, one-second preset reserves 72 GiB per card for weights and prefetch buffers. On MLU590 with SP8 and EP8 this keeps 18 of the 40 blocks resident and streams 81.11 GiB per card per step. For longer clips or less free memory, reduce `magi2_block_resident_gb`. Set it to `0` to stream all blocks.
+
+With `magi2_preallocate_experts` enabled, each worker reserves the pinned buffers for its offloaded expert matrices before reading the checkpoint shards. This gives the weights priority over the file cache on the local NUMA node. These buffers hold the weights for all steps. Set the flag to `false` to allocate each matrix as it is loaded.
 
 By default, the launcher inherits CPU and memory placement. On a NUMA host, check `cnmon topo -m` and `numactl -H`. To bind workers, set both lists in local rank order and install `numactl`. Each entry selects the CPU cores or memory nodes for one worker. For example, on a host where pairs of cards are attached to nodes 2, 3, 5 and 7, spread the pinned weights over two nodes per pair within the same socket.
 

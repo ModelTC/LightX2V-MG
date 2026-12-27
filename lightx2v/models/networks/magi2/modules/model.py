@@ -117,6 +117,7 @@ class Magi2Model(Magi2DiTBase):
             adapter_device,
             offload_blocks=by_block,
             pin_memory=pin_weights,
+            preallocate_experts=config.get("magi2_preallocate_experts", False),
             resident_block_indices=resident,
             weight_group=sp_group if parallel.get("shard_linear") else None,
         )
