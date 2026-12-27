@@ -1634,7 +1634,7 @@ def magi2_mhc_pre_norm_fused_op(
             BT=bt,
             BK=128,
             N_PAD=32,
-            num_warps=8,
+            num_warps=4,
         )
     else:
         for start, count, mod in cached_modality_runs(modality_ids):
@@ -1654,7 +1654,7 @@ def magi2_mhc_pre_norm_fused_op(
                 BT=bt,
                 BK=128,
                 N_PAD=32,
-                num_warps=8,
+                num_warps=4,
             )
 
     _mhc_mix_input_rmsnorm_kernel[(tokens,)](

@@ -366,18 +366,20 @@ class Magi2JointQwen35Encoder:
             ids_dev = ids_cpu.to(self.device)
             embeds = model.get_input_embeddings()(ids_dev)
 
-        if has_visual:
-            with temporary_device_weights(model.visual, device=self.device, enabled=self.cpu_offload):
-                for kind, key in (("image", "pixel_values"), ("video", "pixel_values_videos")):
-                    if key not in inputs:
-                        continue
-                    grid_thw = inputs[f"{kind}_grid_thw"].to(self.device)
-                    slots = (ids_dev[0] == getattr(model.config, f"{kind}_token_id")).nonzero().squeeze(1).split((grid_thw.prod(-1) // model.visual.spatial_merge_size**2).tolist())
-                    for pixels, grid, at in zip(inputs[key].split(grid_thw.prod(-1).tolist()), grid_thw.split(1), slots):
-                        features = getattr(model, f"get_{kind}_features")(pixels.to(self.device), grid, return_dict=True)
-                        embeds[0, at] = features.pooler_output[0].to(embeds.dtype)
-            if self.cpu_offload:
-                torch_device_module.empty_cache()
+        if not has_visual:
+            return embeds, torch.arange(ids_dev.size(1), device=ids_dev.device)[None]
+
+        with temporary_device_weights(model.visual, device=self.device, enabled=self.cpu_offload):
+            for kind, key in (("image", "pixel_values"), ("video", "pixel_values_videos")):
+                if key not in inputs:
+                    continue
+                grid_thw = inputs[f"{kind}_grid_thw"].to(self.device)
+                slots = (ids_dev[0] == getattr(model.config, f"{kind}_token_id")).nonzero().squeeze(1).split((grid_thw.prod(-1) // model.visual.spatial_merge_size**2).tolist())
+                for pixels, grid, at in zip(inputs[key].split(grid_thw.prod(-1).tolist()), grid_thw.split(1), slots):
+                    features = getattr(model, f"get_{kind}_features")(pixels.to(self.device), grid, return_dict=True)
+                    embeds[0, at] = features.pooler_output[0].to(embeds.dtype)
+        if self.cpu_offload:
+            torch_device_module.empty_cache()
 
         positions = model.compute_3d_position_ids(
             input_ids=ids_dev,
