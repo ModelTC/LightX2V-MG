@@ -15,6 +15,7 @@ from lightx2v.utils.registry_factory import (
     RMS_WEIGHT_REGISTER,
     TENSOR_REGISTER,
 )
+from lightx2v_platform.ops.mm import linear_out
 
 
 def apply_modality_rms_norm(
@@ -247,7 +248,7 @@ def grouped_linear(x, weights, sizes):
     out = x.new_empty(len(x), weights.shape[0] // len(sizes))
     for rows, result, weight in zip(x.split(sizes), out.split(sizes), weights.chunk(len(sizes))):
         if len(rows):
-            torch.mm(rows, weight.t(), out=result)
+            linear_out(rows, weight, result)
     return out
 
 
