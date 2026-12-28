@@ -1102,12 +1102,12 @@ def _mh_moe_torch_fallback(
         topk_weights = F.normalize(topk_weights, p=1, dim=-1, eps=ROUTE_NORM_EPS)
     topk_weights = topk_weights * route_scale
 
-    if hygon_bf16 and reference_precision and num_heads == 1 and tokens.is_cuda and os.getenv("MAGI2_FUSED_COMBINE") == "1":
-        from lightx2v_platform.ops.moe.hygon_dcu.magi2 import try_packed_experts
+    if hygon_bf16 and reference_precision and num_heads in (1, 2) and tokens.is_cuda and os.getenv("MAGI2_FUSED_COMBINE") == "1":
+        from lightx2v_platform.ops.moe.hygon_dcu.magi2 import try_packed_heads
 
-        result = try_packed_experts(tokens[:, 0], topk_ids[0], topk_weights[0], w13, w2, _swiglu7_interleaved_torch, swiglu7_interleaved, _combine_kernel)
+        result = try_packed_heads(tokens, topk_ids, topk_weights, w13, w2, num_experts, _swiglu7_interleaved_torch, swiglu7_interleaved, _combine_kernel)
         if result is not None:
-            return result.unsqueeze(1)
+            return result
 
     out = torch.zeros((num_heads, num_tokens, head_dim), dtype=torch.float32, device=tokens.device)
     for h in range(num_heads):

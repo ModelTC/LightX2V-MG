@@ -143,6 +143,7 @@ class Magi2Runner(Magi2BaseRunner):
                 device=self.device,
                 param_dtype=self.param_dtype,
                 cpu_offload=bool(self.config.get("vae_cpu_offload", True)),
+                pin_output=bool(self.config.get("magi2_pin_video_output", True)),
                 use_compile=bool(self.config.get("use_compile", False)),
                 compile_backend=str(self.config.get("compile_backend", "default")),
                 compile_options=self.config.get("compile_options"),
@@ -388,7 +389,7 @@ class Magi2Runner(Magi2BaseRunner):
                             if tail_frames(fps):
                                 frames_thwc = torch.cat([frames_thwc, frames_thwc[-1:]], dim=0)
                             elif input_info.return_result_tensor and video_decoder == "turbo":
-                                # The decoder reuses its pinned output buffer on the next request.
+                                # The decoder reuses its output buffer on the next request.
                                 frames_thwc = frames_thwc.clone()
 
             if measure_dit:

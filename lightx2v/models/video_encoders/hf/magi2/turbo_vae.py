@@ -435,17 +435,19 @@ class Magi2TurboVAE(nn.Module):
         device: torch.device,
         param_dtype: torch.dtype = torch.bfloat16,
         cpu_offload: bool = False,
+        pin_output: bool = True,
     ) -> None:
         super().__init__()
         self.device = device
         self.param_dtype = param_dtype
         self.cpu_offload = cpu_offload
+        self.pin_output = pin_output
         self.temporal_compression_ratio = 4
         self.first_chunk_size = int(arch_config.get("first_chunk_size", 7))
         self.step_size = int(arch_config.get("step_size", 7))
         self.decoder = Magi2TurboDecoder3d(arch_config=arch_config)
         self._compiled_decoders = None
-        self._pinned_host_buf: torch.Tensor | None = None
+        self._host_buf: torch.Tensor | None = None
         self.register_buffer("latents_mean", torch.tensor(LATENTS_MEAN, dtype=torch.float32).view(1, -1, 1, 1, 1), persistent=False)
         self.register_buffer("latents_std", torch.tensor(LATENTS_STD, dtype=torch.float32).view(1, -1, 1, 1, 1), persistent=False)
 
@@ -478,7 +480,7 @@ class Magi2TurboVAE(nn.Module):
 
     def close(self) -> None:
         self._compiled_decoders = None
-        self._pinned_host_buf = None
+        self._host_buf = None
 
     def _pad_to_window_grid(self, z: torch.Tensor) -> tuple[torch.Tensor, int]:
         num_frames = z.shape[2]
@@ -539,18 +541,17 @@ class Magi2TurboVAE(nn.Module):
             if repeat_last_frame:
                 parts.append(last[-1:])
             frames = torch.cat(parts, dim=0)
-            # The pinned allocator can recycle storage once the caller releases
-            # its result. Never retain or overwrite a live response.
-            host_frames = torch.empty(frames.shape, dtype=torch.uint8, device="cpu", pin_memory=True)
+            # A live response must own its storage even when host pinning is disabled.
+            host_frames = torch.empty(frames.shape, dtype=torch.uint8, device="cpu", pin_memory=self.pin_output)
         else:
             frames = torch.cat(chunks, dim=0)
             if num_padding:
                 frames = frames[: -num_padding * self.temporal_compression_ratio]
             frames = frames[:num_sample_frames]
             needed = frames.numel()
-            if self._pinned_host_buf is None or self._pinned_host_buf.numel() < needed:
-                self._pinned_host_buf = torch.empty(needed, dtype=torch.uint8, device="cpu", pin_memory=True)
-            host_frames = self._pinned_host_buf[:needed].view(frames.shape)
+            if self._host_buf is None or self._host_buf.numel() < needed:
+                self._host_buf = torch.empty(needed, dtype=torch.uint8, device="cpu", pin_memory=self.pin_output)
+            host_frames = self._host_buf[:needed].view(frames.shape)
         return host_frames.copy_(frames, non_blocking=False)
 
     @torch.no_grad()
@@ -654,6 +655,7 @@ def load_magi2_turbo_vae(
     device: torch.device,
     param_dtype: torch.dtype = torch.bfloat16,
     cpu_offload: bool = False,
+    pin_output: bool = True,
     use_compile: bool = False,
     compile_backend: str = "default",
     compile_options: dict | None = None,
@@ -673,6 +675,7 @@ def load_magi2_turbo_vae(
             device=device,
             param_dtype=param_dtype,
             cpu_offload=cpu_offload,
+            pin_output=pin_output,
         )
 
     safetensors_path = os.path.join(component_path, "model.safetensors")

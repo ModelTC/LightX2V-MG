@@ -22,11 +22,41 @@ def test_matching_presets():
         assert config["parallel"]["seq_p_size"] == config["parallel"]["ep_size"] == cards
         assert not config.get("taylor_skip_steps")
         assert config["magi2_measure_dit"] and config["magi2_hygon_pin_experts"]
-        assert config.get("magi2_hygon_pin_dense", False) == (cards == 16)
-        if cards == 16:
-            assert config["parallel"]["hygon_all_to_all"] == "kv"
-            assert config["parallel"]["overlap_ep"] and config["parallel"]["ep_chunk_size"] == 3700
+        assert config.get("magi2_pin_video_output", True) == (cards == 16)
+        assert config["magi2_hygon_pin_dense"] and not config["pin_cpu_weights"]
+        assert config["parallel"]["overlap_ep"] and config["parallel"]["ep_chunk_size"] * cards == 59200
+        assert config["parallel"].get("hygon_all_to_all", "flat") == ("kv" if cards == 16 else "flat")
     assert len({prompt for _, _, prompt in service.SAMPLES}) == 3
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_hygon_load_status_uses_cpu_store(monkeypatch, fail):
+    pytest.importorskip("triton")
+    pytest.importorskip("av")
+    from lightx2v.common.offload import shared_weight_coordinator
+    from lightx2v.models.runners.magi2.base_magi2_runner import Magi2BaseRunner
+
+    error = RuntimeError("local load failure") if fail else None
+    statuses = []
+
+    def load():
+        if error:
+            raise error
+
+    def exchange(stage, local):
+        statuses.append(local)
+        if local:
+            raise local
+
+    monkeypatch.setattr(shared_weight_coordinator, "coordinate_rank_local_error", exchange)
+    monkeypatch.setattr(service.dist, "all_gather_object", lambda *_: pytest.fail("GPU collective during host registration"))
+    runner = SimpleNamespace(_warmup_done=True, config={"magi2_hygon_pin_experts": True}, world_size=8, _init_parallel_groups=lambda: None, init_scheduler=lambda: None, load_model=load)
+    if fail:
+        with pytest.raises(RuntimeError, match="local load failure"):
+            Magi2BaseRunner.init_modules(runner)
+    else:
+        Magi2BaseRunner.init_modules(runner)
+    assert statuses == [error]
 
 
 def test_rank_zero_stage_times(monkeypatch, tmp_path):

@@ -67,22 +67,25 @@ def test_cpu_skips_fused_callback(monkeypatch):
 
 
 @pytest.mark.parametrize("failure", [None, "compile", "wrong_result"])
-def test_packed_experts_in_expert_order(failure):
+@pytest.mark.parametrize("heads", [1, 2])
+def test_packed_experts_in_expert_order(failure, heads):
     rng = torch.Generator().manual_seed(42)
     n, experts, dim = 171, 10, 512
-    x = torch.randn(n, dim, generator=rng).bfloat16()
-    weights, ids = torch.randn(n, experts, generator=rng).topk(8)
-    w13 = torch.randn(experts, 32, dim, generator=rng).bfloat16()
-    w2 = torch.randn(experts, dim, 16, generator=rng).bfloat16()
+    x = torch.randn(n, heads, dim, generator=rng).bfloat16()
+    weights, ids = torch.randn(heads, n, experts, generator=rng).topk(8)
+    w13 = torch.randn(heads * experts, 32, dim, generator=rng).bfloat16()
+    w2 = torch.randn(heads * experts, dim, 16, generator=rng).bfloat16()
     expected = torch.zeros_like(x, dtype=torch.float32)
-    for e in range(experts):
-        token, slot = torch.where(ids == e)
-        hidden = _reference(x[token] @ w13[e].T)
-        expected[token] += (hidden @ w2[e].T).float() * weights[token, slot, None]
+    for h in range(heads):
+        for e in range(experts):
+            token, slot = torch.where(ids[h] == e)
+            row = h * experts + e
+            hidden = _reference(x[token, h] @ w13[row].T)
+            expected[token, h] += (hidden @ w2[row].T).float() * weights[h, token, slot, None]
 
     def combine(packed, rows, scales, out, *, D, TOP_K, enable_fp_fusion):
-        if failure == "compile":
-            raise RuntimeError("compilation failed")
+        if failure == "compile" and kernel.__getitem__.call_count == heads:
+            raise RuntimeError("last head failed")
         out.zero_()
         for k in range(TOP_K):
             out.add_(packed[rows[:, k]].float() * scales[:, k, None])
@@ -92,17 +95,19 @@ def test_packed_experts_in_expert_order(failure):
     kernel = MagicMock()
     kernel.__getitem__.return_value.side_effect = combine
     for _ in range(2):
-        result = magi2.try_packed_experts(x, ids, weights, w13, w2, _reference, None, kernel)
+        result = magi2.try_packed_heads(x, ids, weights, w13, w2, experts, _reference, None, kernel)
         if failure:
             assert result is None
         else:
             torch.testing.assert_close(result, expected.bfloat16(), rtol=0, atol=0)
-    assert kernel.__getitem__.call_count == (1 if failure else 2)
+    expected_calls = {"wrong_result": 1, "compile": heads, None: 2 * heads}
+    assert kernel.__getitem__.call_count == expected_calls[failure]
     assert kernel.__getitem__.return_value.call_args.kwargs == {"D": dim, "TOP_K": 8, "enable_fp_fusion": False}
 
 
 @pytest.mark.skipif(os.getenv("PLATFORM") != "hygon_dcu" or not torch.cuda.is_available(), reason="requires a Hygon DCU")
-def test_dtk_expert_path_uses_triton(monkeypatch):
+@pytest.mark.parametrize("heads", [1, 2])
+def test_dtk_expert_path_uses_triton(monkeypatch, heads):
     pytest.importorskip("triton")
     from lightx2v.models.networks.magi2 import kernels
 
@@ -113,14 +118,14 @@ def test_dtk_expert_path_uses_triton(monkeypatch):
     def rand(*shape):
         return torch.randn(*shape, device=device, generator=rng, dtype=torch.bfloat16)
 
-    x = rand(257, 1, dim)
-    gate = rand(experts, dim).float()
-    bias = torch.zeros(experts, device=device)
-    w13 = rand(experts, 2 * width, dim) * 0.08
-    w2 = rand(experts, dim, width) * 0.025
+    x = rand(257, heads, dim)
+    gate = rand(heads * experts, dim).float()
+    bias = torch.zeros(heads * experts, device=device)
+    w13 = rand(heads * experts, 2 * width, dim) * 0.08
+    w2 = rand(heads * experts, dim, width) * 0.025
 
     def run():
-        return kernels._mh_moe_torch_fallback(x, gate, bias, w13, w2, 8, 5.16, True, "sigmoid", 1, experts, reference_precision=True).float()
+        return kernels._mh_moe_torch_fallback(x, gate, bias, w13, w2, 8, 5.16, True, "sigmoid", heads, experts, reference_precision=True).float()
 
     monkeypatch.delenv("MAGI2_FUSED_COMBINE", raising=False)
     monkeypatch.setenv("MAGI2_FUSED_ACT", "0")

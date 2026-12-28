@@ -140,3 +140,23 @@ def test_latent_rounding_and_pixel_conversion(monkeypatch, reference):
     monkeypatch.setattr(vae, "_collect_frames", lambda chunks, *args, **kwargs: chunks[0])
     pixels = vae.decode_to_uint8(grid, parallel=False, reference_precision=reference)
     assert torch.all(pixels == (127 if reference else 128))
+
+
+def test_pageable_turbo_vae_frame_collection():
+    pytest.importorskip("triton")
+    from lightx2v.models.video_encoders.hf.magi2.turbo_vae import Magi2TurboVAE
+
+    vae = Magi2TurboVAE.__new__(Magi2TurboVAE)
+    torch.nn.Module.__init__(vae)
+    vae.pin_output = False
+    vae._host_buf = None
+    vae.temporal_compression_ratio = 4
+    pixels = torch.arange(24, dtype=torch.uint8).reshape(8, 1, 1, 3)
+    windows = [pixels[:2], pixels[2:]]
+    shared = vae._collect_frames(windows, 4, 1, owned_output=False, repeat_last_frame=False)
+    assert not shared.is_pinned() and torch.equal(shared, pixels[:4])
+    owned = vae._collect_frames(windows, 4, 1, owned_output=True, repeat_last_frame=True)
+    assert owned.data_ptr() != shared.data_ptr() and not owned.is_pinned()
+    again = vae._collect_frames([pixels.flip(0)], 4, 1, owned_output=False, repeat_last_frame=False)
+    assert again.data_ptr() == shared.data_ptr()
+    assert torch.equal(owned, pixels[[0, 1, 2, 3, 3]])

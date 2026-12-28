@@ -128,7 +128,7 @@ def batched_experts(
 
 @torch.no_grad()
 def try_packed_experts(x, ids, weights, w13, w2, activation, fused_activation, combine_kernel):
-    """Run one EP16 head directly in packed order. Return None to use the original path."""
+    """Run one local head directly in packed order. Return None to use the original path."""
     if x.dtype != torch.bfloat16 or not x.numel() or x.shape[1] != 512 or ids.shape[1] != 8 or weights.dtype != torch.float32:
         return None
     verified = _FUSED_COMBINE_STATUS.get(x.device)
@@ -142,7 +142,8 @@ def try_packed_experts(x, ids, weights, w13, w2, activation, fused_activation, c
     # Scatter just the row indices. Padding reads token zero and is never reduced.
     tokens = order.new_zeros(length)
     tokens.scatter_(0, positions, order // ids.shape[1])
-    packed = x.index_select(0, tokens)
+    # EP8 takes a strided column of the token-major input for each local head.
+    packed = x.contiguous().index_select(0, tokens)
     _run_batches(packed, batches, w13, w2, activation, fused_activation)
 
     # Invert the packed layout and accumulate in expert ID order, not top-k score order.
@@ -171,3 +172,17 @@ def try_packed_experts(x, ids, weights, w13, w2, activation, fused_activation, c
         logger.warning("MAGI-2 falling back to index_add on {}: {}", x.device, exc)
         return None
     return out.bfloat16()
+
+
+@torch.no_grad()
+def try_packed_heads(tokens, ids, weights, w13, w2, num_experts, activation, fused_activation, combine_kernel):
+    """EP16 owns one head and EP8 owns two. Reuse the packed workspace one head at a time."""
+    outputs = []
+    for h in range(tokens.shape[1]):
+        # Expert IDs restart at zero for each head. Weight rows are head-major.
+        rows = slice(h * num_experts, (h + 1) * num_experts)
+        result = try_packed_experts(tokens[:, h], ids[h], weights[h], w13[rows], w2[rows], activation, fused_activation, combine_kernel)
+        if result is None:
+            return None
+        outputs.append(result)
+    return outputs[0].unsqueeze(1) if len(outputs) == 1 else torch.stack(outputs, dim=1)

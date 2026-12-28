@@ -165,7 +165,7 @@ class Magi2BaseModel(BaseTransformerModel):
         # W13 and W2 contain three BF16 projections per local expert.
         expert_width = arch.split_merge_dim // arch.moe_num_heads
         rank_bytes = streamed * self.shard.local_num_heads * arch.moe_num_experts * expert_width * arch.moe_expert_intermediate_size * 3 * 2
-        self._expert_cache = HygonHostCache(self.device, rank_bytes)
+        self._expert_cache = HygonHostCache(self.device, rank_bytes, reserve_gib=self.config.get("magi2_hygon_pin_reserve_gib"))
 
     def _validate_contiguous_config(self, lora_path) -> None:
         from lightx2v.common.offload.block_loader import validate_contiguous_config

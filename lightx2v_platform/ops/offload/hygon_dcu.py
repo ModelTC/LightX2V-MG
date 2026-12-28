@@ -26,7 +26,7 @@ def _load_hip():
 class HygonHostCache:
     """Copy directly into independent mappings, never register a file-backed checkpoint view."""
 
-    def __init__(self, device: torch.device, rank_bytes: int):
+    def __init__(self, device: torch.device, rank_bytes: int, *, reserve_gib: int | None = None):
         self.device = device
         self._registered = {}
         self._hip = None
@@ -35,9 +35,13 @@ class HygonHostCache:
         # Budget all local workers together and leave room for non-expert weights and activations.
         local_ranks = int(os.environ.get("LOCAL_WORLD_SIZE", torch.cuda.device_count() or 1))
         available = psutil.virtual_memory().available
+        if reserve_gib is not None and (type(reserve_gib) is not int or reserve_gib <= 0):
+            raise ValueError("magi2_hygon_pin_reserve_gib must be a positive integer")
+        # On a dedicated node we can reserve a fixed allowance for the text encoder and runtime.
+        budget = int(0.85 * available) if reserve_gib is None else max(0, available - reserve_gib * 2**30)
         # Reserve all expert pages up front, even though loading alternates between experts and dense slabs.
-        self._dense_budget = int(0.85 * available) // local_ranks - rank_bytes
-        if rank_bytes * local_ranks > 0.85 * available:
+        self._dense_budget = budget // local_ranks - rank_bytes
+        if self._dense_budget < 0:
             logger.warning(f"[magi2] skipping HIP registration: {rank_bytes * local_ranks / 2**30:.1f} GiB of experts, {available / 2**30:.1f} GiB available on this host")
             return
         try:

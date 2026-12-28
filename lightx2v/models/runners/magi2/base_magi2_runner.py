@@ -139,6 +139,13 @@ class Magi2BaseRunner(BaseRunner):
             self.load_model()
         except Exception as exc:
             error = exc
+        if self.world_size > 1 and self.config.get("magi2_hygon_pin_experts", False):
+            # Registering hundreds of GiB can leave early ranks waiting past the RCCL
+            # watchdog. Exchange load status on the CPU store without enqueuing DCU work.
+            from lightx2v.common.offload.shared_weight_coordinator import coordinate_rank_local_error
+
+            coordinate_rank_local_error("MAGI-2 weight loading", error)
+            return
         if self.world_size > 1:
             errors: list[str | None] = [None] * self.world_size
             local_msg = None if error is None else f"rank {self.global_rank}: {type(error).__name__}: {error}"

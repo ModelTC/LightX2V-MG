@@ -126,6 +126,32 @@ def test_dense_budget_leaves_room_for_future_experts(hip, monkeypatch):
     cache.close()
 
 
+def test_fixed_host_reserve_is_applied_once_per_node(hip, monkeypatch):
+    rank_bytes = 90 * 2**30
+    remaining = 8 * mmap.PAGESIZE
+    available = 8 * rank_bytes + 90 * 2**30 + remaining
+    monkeypatch.setattr(hygon_dcu.psutil, "virtual_memory", lambda: SimpleNamespace(available=available))
+    cache = hygon_dcu.HygonHostCache(torch.device("cuda:0"), rank_bytes, reserve_gib=90)
+    dense = {"gate": torch.ones(mmap.PAGESIZE // 4)}
+    cache.materialize_dense(dense)
+    assert cache.dense_bytes == mmap.PAGESIZE
+    assert cache.materialize_dense(dense) is dense
+    cache.close()
+
+    available -= remaining + 1
+    cache = hygon_dcu.HygonHostCache(torch.device("cuda:0"), rank_bytes, reserve_gib=90)
+    source = torch.ones(mmap.PAGESIZE // 2, dtype=torch.bfloat16)
+    assert cache.materialize(source) is source
+    assert cache.materialize_dense(dense) is dense
+    cache.close()
+
+
+@pytest.mark.parametrize("value", [0, -1, True, 1.5])
+def test_invalid_host_reserve(value):
+    with pytest.raises(ValueError, match="magi2_hygon_pin_reserve_gib"):
+        hygon_dcu.HygonHostCache(torch.device("cuda:0"), 0, reserve_gib=value)
+
+
 def test_partial_registration_and_cleanup_retry(hip):
     hip.hipHostRegister.side_effect = [0, 2]
     hip.hipHostUnregister.side_effect = [1, 0]
