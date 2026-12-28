@@ -23,6 +23,7 @@ from lightx2v.models.networks.magi2.infer.module_io import (
 )
 from lightx2v.models.networks.magi2.kernels import (
     combine_moe_outputs,
+    get_ep_exchange,
     get_gate_bf16x3,
     get_magi2_sage_attn2,
     get_magi2_sage_attn2_sparse,
@@ -38,7 +39,6 @@ from lightx2v.models.networks.magi2.kernels import (
     mix_residual_streams,
     register_process_group,
     split_modality_ids,
-    start_magi2_ep_exchange,
     swiglu7_interleaved,
 )
 from lightx2v.models.networks.magi2.weights.common import (
@@ -78,15 +78,15 @@ class _Magi2BaseTransformerInfer(BaseTransformerInfer):
         self.arch = arch
         self.sp_group = sp_group
         self.ep_group = ep_group
-        exchange_mode = (config.get("parallel") or {}).get("hygon_all_to_all", "flat")
-        self.sp_group_key = register_process_group(sp_group, exchange_mode)
-        self.ep_group_key = register_process_group(ep_group, exchange_mode)
+        self.sp_group_key = register_process_group(sp_group)
+        self.ep_group_key = register_process_group(ep_group)
         self.sp_size = 1 if sp_group is None else dist.get_world_size(sp_group)
         self.sp_rank = 0 if sp_group is None else dist.get_rank(sp_group)
         self.ep_size = 1 if ep_group is None else dist.get_world_size(ep_group)
         self.overlap_ep = bool((config.get("parallel") or {}).get("overlap_ep", True))
         self.ep_chunk_size = (config.get("parallel") or {}).get("ep_chunk_size")
         self.ep_quant_scheme = (config.get("parallel") or {}).get("ep_quant_scheme")
+        self.reference_precision = config.get("magi2_reference_precision", False)
         self.fp8_qmax = config.get("dit_fp8_activation_qmax")
         self.share_moe_input_quant = config.get("share_moe_input_quant", False)
         # Other architectures may use different GEMMs for fused and standalone FP8.
@@ -106,10 +106,6 @@ class _Magi2BaseTransformerInfer(BaseTransformerInfer):
         local_q = self.num_heads // self.sp_size
         self._sink_start = self.sp_rank * local_q
         self._sink_end = self._sink_start + local_q
-        if exchange_mode != "flat":
-            # The communication op owns head placement. A host-local SP8
-            # lane needs different sinks from the same rank in global SP16.
-            self._sink_start, self._sink_end = 0, self.num_heads
 
         self.infer_func = self.infer_without_offload
         self.init_compile(config)
@@ -165,7 +161,6 @@ class _Magi2BaseTransformerInfer(BaseTransformerInfer):
         arch = self.arch
         moe = mlp_w.moe_mlp
         local_num_heads = arch.moe_num_heads // self.ep_size
-        reference_precision = self.config.get("magi2_reference_precision", False)
 
         # Keep expert dispatch, independent shared projections and combine in one compiled op.
         if (
@@ -229,7 +224,7 @@ class _Magi2BaseTransformerInfer(BaseTransformerInfer):
                 xq,
                 xs,
                 self.ep_chunk_size,
-                reference_precision,
+                self.reference_precision,
             )
 
         # Quantized / LoRA MMWeight path (uses native MMWeight.apply with EP all-to-all overlap).
@@ -258,7 +253,7 @@ class _Magi2BaseTransformerInfer(BaseTransformerInfer):
                 moe.w13_scale.tensor if moe.fp8 else None,
                 moe.w2_scale.tensor if moe.fp8 else None,
                 self.fp8_qmax,
-                reference_precision,
+                self.reference_precision,
             ).reshape(num_tokens, moe_hidden)
             routed = mlp_w.merge_linear.apply(routed)
             agnostic = mlp_w.shared_expert_fc2.apply(swiglu7_interleaved(mlp_w.shared_expert_fc1.apply(h)))
@@ -266,10 +261,11 @@ class _Magi2BaseTransformerInfer(BaseTransformerInfer):
                 swiglu7_interleaved(mlp_w.modality_specific_shared_expert_fc1.apply(h, modality_ids)),
                 modality_ids,
             )
-            return combine_moe_outputs(routed, agnostic, per_mod, shared_first=reference_precision)
+            return combine_moe_outputs(routed, agnostic, per_mod, shared_first=self.reference_precision)
 
         send_disp = moe_in.view(num_tokens, self.ep_size, local_num_heads, head_dim).transpose(0, 1).contiguous()
-        receive = start_magi2_ep_exchange(send_disp, self.ep_group_key)
+        start_exchange = get_ep_exchange(self.ep_group_key)
+        receive = start_exchange(send_disp, self.ep_group, None)
         if not self.overlap_ep:
             recv_disp = receive()
         agnostic = mlp_w.shared_expert_fc2.apply(swiglu7_interleaved(mlp_w.shared_expert_fc1.apply(h)))
@@ -293,10 +289,10 @@ class _Magi2BaseTransformerInfer(BaseTransformerInfer):
             moe.w13_scale.tensor if moe.fp8 else None,
             moe.w2_scale.tensor if moe.fp8 else None,
             self.fp8_qmax,
-            reference_precision,
+            self.reference_precision,
         )
         send_undisp = moe_out.view(self.ep_size, num_tokens, local_num_heads, head_dim).contiguous()
-        receive = start_magi2_ep_exchange(send_undisp, self.ep_group_key)
+        receive = start_exchange(send_undisp, self.ep_group, None)
         if not self.overlap_ep:
             recv_undisp = receive()
         per_mod = mlp_w.modality_specific_shared_expert_fc2.apply(
@@ -306,7 +302,7 @@ class _Magi2BaseTransformerInfer(BaseTransformerInfer):
         if self.overlap_ep:
             recv_undisp = receive()
         routed_full = recv_undisp.transpose(0, 1).contiguous().view(num_tokens, moe_hidden)
-        return combine_moe_outputs(mlp_w.merge_linear.apply(routed_full), agnostic, per_mod, shared_first=reference_precision)
+        return combine_moe_outputs(mlp_w.merge_linear.apply(routed_full), agnostic, per_mod, shared_first=self.reference_precision)
 
     def infer(self, block_weights, pre_infer_out):
         return self.infer_func(block_weights, pre_infer_out)

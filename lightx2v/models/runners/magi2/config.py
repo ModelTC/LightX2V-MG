@@ -20,7 +20,7 @@ def _require_path(path: str, label: str) -> str:
 
 def configure_expert_parallelism(config: dict, seq_p_size: int, moe_num_heads: int) -> None:
     quant_keys = ("seq_p_quant_scheme", "ep_quant_scheme")
-    for key in ("ep_size", "overlap_ep", "ep_chunk_size", "sp_head_chunk", "hygon_all_to_all", *quant_keys):
+    for key in ("ep_size", "overlap_ep", "ep_chunk_size", "sp_head_chunk", *quant_keys):
         if key in config:
             raise ValueError(f"Move {key} to parallel.{key} in the MAGI-2 configuration")
 
@@ -51,7 +51,7 @@ def load_config(deployment_config: dict) -> dict:
     import torch.distributed as dist
 
     from lightx2v.models.networks.magi2.checkpoint_io import resolve_magi2_arch_config
-    from lightx2v_platform.ops.magi2 import configure
+    from lightx2v_platform.ops.magi2 import configure, get_extension
 
     model_path = deployment_config.get("model_path")
     if not model_path:
@@ -100,7 +100,8 @@ def load_config(deployment_config: dict) -> dict:
         if config.get("compile_options", {}).get("triton.cudagraphs"):
             raise ValueError("Disable Inductor CUDA graphs when capturing MAGI-2 offload slots")
         config["use_cuda_graph"] = True  # Configure NCCL graph support before group initialization.
-    attention_backends = ("flash_attn3", "flash_attn_hygon_dcu", "sage_attn2", "sage_attn2_triton", "sage_attn2_sparse", "flashinfer_nvfp4")
+    attention_backends = ("flash_attn3", "sage_attn2", "sage_attn2_triton", "sage_attn2_sparse", "flashinfer_nvfp4")
+    attention_backends += get_extension("runner", "attention_backends", ())
     if config["attn_type"] not in attention_backends:
         raise ValueError(f"MAGI-2 attn_type must be one of {attention_backends}, got {config['attn_type']!r}")
 
@@ -190,17 +191,9 @@ def load_config(deployment_config: dict) -> dict:
         raise ValueError("MAGI-2 sage_attn2_sparse requires parallel.seq_p_size=8")
 
     configure_expert_parallelism(config, seq_p_size, arch.moe_num_heads)
-    # BW1000 SP16 shares each KV head between two consecutive ranks.
-    hygon_sp16 = config["attn_type"] == "flash_attn_hygon_dcu" and seq_p_size == 16 and arch.num_query_groups == 8
-    exchange = parallel.get("hygon_all_to_all", "flat")
-    if exchange not in ("flat", "split", "packed", "hybrid", "kv"):
-        raise ValueError("parallel.hygon_all_to_all must be flat, split, packed, hybrid or kv")
-    if exchange != "flat":
-        if not hygon_sp16 or parallel["ep_size"] != 16:
-            raise ValueError("MAGI-2 hierarchical exchange requires flash_attn_hygon_dcu and SP=EP=16")
-        if parallel.get("seq_p_quant_scheme") or parallel.get("ep_quant_scheme"):
-            raise ValueError("MAGI-2 hierarchical exchange requires unquantized SP and EP communication")
-    if arch.num_attention_heads % seq_p_size != 0 or (arch.num_query_groups % seq_p_size != 0 and not hygon_sp16):
+    parallel_kv_heads = get_extension("runner", "parallel_kv_heads")
+    kv_heads = arch.num_query_groups if parallel_kv_heads is None else parallel_kv_heads(config, seq_p_size, arch.num_query_groups)
+    if arch.num_attention_heads % seq_p_size != 0 or kv_heads % seq_p_size != 0:
         raise ValueError(f"MAGI-2 seq_p_size ({seq_p_size}) must divide num_attention_heads ({arch.num_attention_heads}) and num_query_groups ({arch.num_query_groups})")
 
     chunk = parallel.get("sp_head_chunk", 0)

@@ -22,25 +22,48 @@ def kernels(monkeypatch):
     pytest.importorskip("triton")
     from lightx2v.models.networks.magi2 import kernels
 
-    monkeypatch.setenv("PLATFORM", "hygon_dcu")
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(kernels, "_is_capturing", lambda: False)
     return kernels
 
 
 @pytest.mark.parametrize("inference", [True, False])
 def test_offloaded_weight_slot_is_refreshed(kernels, inference):
+    from lightx2v.models.networks.magi2.model import Magi2Model
+
+    model = Magi2Model.__new__(Magi2Model)
+    model.device = torch.device("cpu")
     with torch.inference_mode(inference):
-        slot = torch.ones(24, 128)
+        with model._device_slot_ctx():
+            slot = torch.ones(24, 128)
+        assert torch.is_inference_mode_enabled() == inference
+        assert not slot.is_inference()
         first_proj = kernels._get_v2_mhc_w_pad(slot, 1)
         first_gate = kernels.get_gate_bf16x3(slot)
-        if not inference:
-            assert kernels._get_v2_mhc_w_pad(slot, 1) is first_proj
-            assert kernels.get_gate_bf16x3(slot) is first_gate
+        assert kernels._get_v2_mhc_w_pad(slot, 1) is first_proj
+        assert kernels.get_gate_bf16x3(slot) is first_gate
         slot.copy_(torch.full_like(slot, 2.0))
         proj = kernels._get_v2_mhc_w_pad(slot, 1)
         gate = kernels.get_gate_bf16x3(slot)
         torch.testing.assert_close(proj[0][0, :, :24].T.float(), slot)
-        torch.testing.assert_close(gate.float().sum(0), slot)
+        torch.testing.assert_close(gate if gate is slot else gate.float().sum(0), slot)
+
+
+def test_resident_weights_reuse_conversions_outside_graph_capture(kernels, monkeypatch):
+    from lightx2v_platform.base.global_var import PLATFORM
+
+    with torch.inference_mode():
+        weight = torch.ones(24, 128)
+        gate = kernels.get_gate_bf16x3(weight)
+        projection = kernels._get_v2_mhc_w_pad(weight, 1)
+        assert kernels.get_gate_bf16x3(weight) is gate
+        assert kernels._get_v2_mhc_w_pad(weight, 1) is projection
+        monkeypatch.setattr(kernels, "_is_capturing", lambda: True)
+        assert kernels._get_v2_mhc_w_pad(weight, 1) is not projection
+        if PLATFORM == "cuda":
+            assert gate.shape == (3, *weight.shape)
+            assert kernels.get_gate_bf16x3(weight) is not gate
+        elif PLATFORM == "hygon_dcu":
+            assert gate is weight
 
 
 def test_shared_expert_sum_before_routed(kernels):
@@ -49,7 +72,12 @@ def test_shared_expert_sum_before_routed(kernels):
     assert kernels.combine_moe_outputs(routed, shared, specific, shared_first=False).item() == 0
 
 
-def test_routing_and_projection_match_unpacked_experts(kernels):
+def test_routing_and_projection_match_unpacked_experts(kernels, monkeypatch):
+    from lightx2v_platform.ops.magi2.hygon_dcu import kernels as hygon
+
+    if kernels.get_gate_bf16x3 is not hygon.get_gate_bf16x3:
+        monkeypatch.setattr(kernels, "get_gate_bf16x3", hygon.get_gate_bf16x3)
+        monkeypatch.setattr(kernels, "magi2_mh_moe_ranked_op", hygon.magi2_mh_moe_ranked_op)
     rng = torch.Generator().manual_seed(42)
     rows, heads, dim, experts, hidden, top_k = 53, 2, 16, 16, 32, 8
     x = torch.randn(rows, heads, dim, generator=rng).bfloat16()

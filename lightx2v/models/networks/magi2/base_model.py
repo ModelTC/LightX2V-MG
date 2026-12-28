@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import gc
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from typing import Any
 
 import torch
@@ -22,7 +22,7 @@ from lightx2v.models.networks.magi2.checkpoint_io import (
 from lightx2v.models.networks.magi2.kernels import clear_magi2_runtime_caches
 from lightx2v.models.networks.magi2.weights.common import expand_modality_weights
 from lightx2v.utils.memory import maybe_empty_cache
-from lightx2v_platform.base.global_var import AI_DEVICE, PLATFORM
+from lightx2v_platform.base.global_var import AI_DEVICE
 
 torch_device_module = getattr(torch, AI_DEVICE)
 
@@ -141,33 +141,8 @@ class Magi2BaseModel(BaseTransformerModel):
         self._plan_residency(initially_on_cpu=initially_on_cpu)
 
         self._init_infer_class()
-        self._expert_cache = None
-        try:
-            self._init_weights(weight_dict=weight_dict)
-            self._init_infer()
-        except BaseException:
-            if self._expert_cache is not None:
-                self._expert_cache.close()
-            raise
-
-    def _init_expert_cache(self) -> None:
-        if not self.config.get("magi2_hygon_pin_experts", False):
-            if self.config.get("magi2_hygon_pin_dense", False):
-                raise ValueError("magi2_hygon_pin_dense requires magi2_hygon_pin_experts=true")
-            return
-        if PLATFORM != "hygon_dcu" or self._loader_mode != "official" or self.dit_quantized or self.param_dtype != torch.bfloat16:
-            raise ValueError("magi2_hygon_pin_experts requires official BF16 MAGI-2 on Hygon DCU")
-        if not self.cpu_offload or self.offload_granularity != "block" or self.pin_cpu_weights or self.config.get("pin_expert_down_blocks", 0):
-            raise ValueError("magi2_hygon_pin_experts requires block offload with pin_cpu_weights=false and pin_expert_down_blocks=0")
-
-        from lightx2v_platform.ops.offload.hygon_dcu import HygonHostCache
-
-        arch = self.arch_config
-        streamed = len(set(arch.moe_layers) - self.resident_block_indices)
-        # W13 and W2 contain three BF16 projections per local expert.
-        expert_width = arch.split_merge_dim // arch.moe_num_heads
-        rank_bytes = streamed * self.shard.local_num_heads * arch.moe_num_experts * expert_width * arch.moe_expert_intermediate_size * 3 * 2
-        self._expert_cache = HygonHostCache(self.device, rank_bytes, reserve_gib=self.config.get("magi2_hygon_pin_reserve_gib"))
+        self._init_weights(weight_dict=weight_dict)
+        self._init_infer()
 
     def _validate_contiguous_config(self, lora_path) -> None:
         from lightx2v.common.offload.block_loader import validate_contiguous_config
@@ -184,10 +159,13 @@ class Magi2BaseModel(BaseTransformerModel):
             if self.config.get("dit_quantized", False):
                 raise ValueError("MAGI-2 contiguous block offload does not support dit_quantized")
 
-    def _device_ctx(self):
-        if self.device.type == AI_DEVICE:
-            return torch_device_module.device(self.device)
-        return nullcontext()
+    @contextmanager
+    def _device_slot_ctx(self):
+        # Reusable slots need version counters so copy_ invalidates cached gate
+        # and mHC conversions even when the caller loads under inference_mode.
+        device_ctx = torch_device_module.device(self.device) if self.device.type == AI_DEVICE else nullcontext()
+        with device_ctx, torch.inference_mode(False), torch.no_grad():
+            yield
 
     def _resolve_arch_config(self, model_path: str, config: dict):
         raise NotImplementedError
@@ -286,7 +264,7 @@ class Magi2BaseModel(BaseTransformerModel):
                 prepare_contiguous_group(self.transformer_weights.offload_main_group, weight_dict)
 
         # Load CUDA offload buffer templates BEFORE source blocks (CPU loading pops from weight_dict).
-        with self._device_ctx():
+        with self._device_slot_ctx():
             if self.transformer_weights.offload_mm_block_cuda_buffers is not None:
                 self.transformer_weights.offload_mm_block_cuda_buffers.load(weight_dict)
             if self.transformer_weights.offload_main_block_cuda_buffers is not None:
@@ -327,7 +305,7 @@ class Magi2BaseModel(BaseTransformerModel):
             if block_idx != template_idx:
                 raise RuntimeError(f"Expected first streamed offloaded {family} block to be template blocks.{template_idx}, got blocks.{block_idx}")
             family_layouts[family] = plan.layout
-            with self._device_ctx():
+            with self._device_slot_ctx():
                 for slot in device_slots:
                     slot_plan = BlockLoadPlan(slot, metadata, unit_dict.keys(), device_buffer=True, layout=plan.layout)
                     slot_plan.load(slot, unit_dict)
@@ -339,8 +317,10 @@ class Magi2BaseModel(BaseTransformerModel):
     def _load_streamed_block(self, block_idx, unit_dict):
         self.transformer_weights.blocks[block_idx].load(unit_dict)
 
+    def _checkpoint_adapter(self):
+        return None
+
     def _load_from_checkpoint_streaming(self) -> None:
-        self._init_expert_cache()
         load_device = self.device if (not self._initially_on_cpu or self._use_hybrid) else torch.device("cpu")
         mm_template = self.transformer_weights.mm_offload_indices[0] if self.transformer_weights.mm_offload_indices else None
         main_template = self.transformer_weights.main_offload_indices[0] if self.transformer_weights.main_offload_indices else None
@@ -364,9 +344,8 @@ class Magi2BaseModel(BaseTransformerModel):
             adapters_on_device=self.adapters_on_device if self._use_hybrid else None,
             pin_cpu=self.pin_cpu_weights,
             pin_expert_down_blocks=self.config.get("pin_expert_down_blocks", 0),
-            materialize_expert=self._expert_cache.materialize if self._expert_cache is not None else None,
-            materialize_dense=self._expert_cache.materialize_dense if self.config.get("magi2_hygon_pin_dense", False) else None,
             max_workers=int(self.config.get("load_workers", 8)),
+            checkpoint_adapter=self._checkpoint_adapter(),
             validate_unit=self._validate_checkpoint_unit,
             pin_host_unit=self._pin_host_unit,
         ):
@@ -396,18 +375,13 @@ class Magi2BaseModel(BaseTransformerModel):
                         family_layouts=family_layouts,
                     )
                 else:
-                    with self._device_ctx():
+                    with self._device_slot_ctx():
                         if block_idx == mm_template and self.transformer_weights.offload_mm_block_cuda_buffers is not None:
                             self.transformer_weights.offload_mm_block_cuda_buffers.load(unit_dict)
                         if block_idx == main_template and self.transformer_weights.offload_main_block_cuda_buffers is not None:
                             self.transformer_weights.offload_main_block_cuda_buffers.load(unit_dict)
                     self._load_streamed_block(block_idx, unit_dict)
             del unit_dict
-
-        if self._expert_cache is not None:
-            dense_bytes = self._expert_cache.dense_bytes
-            expert_bytes = self._expert_cache.registered_bytes - dense_bytes
-            logger.info(f"[magi2] EP rank {self.shard.ep_rank}: HIP registered {expert_bytes / 2**30:.2f} GiB of streamed experts and {dense_bytes / 2**30:.2f} GiB of dense blocks")
 
         if self.cpu_offload_block_contiguous:
             if mm_offload_set and "mm" not in family_layouts:
@@ -482,8 +456,6 @@ class Magi2BaseModel(BaseTransformerModel):
             self.transformer_infer.close()
             if getattr(getattr(self, "scheduler", None), "transformer_infer", None) is self.transformer_infer:
                 self.scheduler.transformer_infer = None
-        if self._expert_cache is not None:
-            self._expert_cache.close()
         self.close_numa_cpu_weights()
         self.close_shared_cpu_weights()
 

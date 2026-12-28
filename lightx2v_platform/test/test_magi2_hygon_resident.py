@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from lightx2v_platform.ops.magi2.hygon_dcu import runner as hygon_runner
 from scripts.magi2.server import hygon_resident as service
 
 
@@ -30,16 +31,20 @@ def test_matching_presets():
 
 
 @pytest.mark.parametrize("fail", [False, True])
-def test_hygon_load_status_uses_cpu_store(monkeypatch, fail):
+@pytest.mark.parametrize("mode", ["flat", "kv"])
+def test_hygon_load_status_uses_cpu_store(monkeypatch, fail, mode):
     pytest.importorskip("triton")
     pytest.importorskip("av")
     from lightx2v.common.offload import shared_weight_coordinator
     from lightx2v.models.runners.magi2.base_magi2_runner import Magi2BaseRunner
+    from lightx2v_platform.ops.magi2.hygon_dcu import kernels
 
     error = RuntimeError("local load failure") if fail else None
     statuses = []
+    registrations = []
 
     def load():
+        assert registrations == ([(runner.sp_group, mode)] if mode == "kv" else [])
         if error:
             raise error
 
@@ -48,12 +53,15 @@ def test_hygon_load_status_uses_cpu_store(monkeypatch, fail):
         if local:
             raise local
 
+    monkeypatch.setattr(Magi2BaseRunner, "_model_load_stage", hygon_runner._model_load_stage)
+    monkeypatch.setattr(kernels, "register_exchange", lambda group, transport: registrations.append((group, transport)))
     monkeypatch.setattr(shared_weight_coordinator, "coordinate_rank_local_error", exchange)
     monkeypatch.setattr(service.dist, "all_gather_object", lambda *args, **kwargs: pytest.fail("GPU collective during host registration"))
     runner = object.__new__(Magi2BaseRunner)
     runner._warmup_done = True
-    runner.config = {"magi2_hygon_pin_experts": True}
-    runner.world_size = 8
+    runner.config = {"magi2_hygon_pin_experts": True, "parallel": {"hygon_all_to_all": mode}}
+    runner.world_size = 16 if mode == "kv" else 8
+    runner.sp_group = runner.ep_group = object()
     runner._init_parallel_groups = lambda: None
     runner.init_scheduler = lambda: None
     runner.load_model = load
@@ -152,12 +160,14 @@ def test_prompt_lru_and_reference_bypass():
 
 
 @pytest.mark.parametrize("resident", [False, True])
-def test_warmup_presets_and_resident_shape(resident):
+def test_warmup_presets_and_resident_shape(monkeypatch, resident):
     pytest.importorskip("triton")
     pytest.importorskip("av")
     pytest.importorskip("transformers")
     from lightx2v.models.runners.magi2.magi2_runner import Magi2Runner
 
+    monkeypatch.setattr(Magi2Runner, "_warmup_rounds", hygon_runner._warmup_rounds)
+    monkeypatch.setattr(Magi2Runner, "_warmup_shape", hygon_runner._warmup_shape)
     runner = object.__new__(Magi2Runner)
     runner.config = {
         "task": "i2av",

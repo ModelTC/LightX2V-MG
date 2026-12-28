@@ -58,6 +58,8 @@ def test_sp16_topology(monkeypatch, tmp_path):
     from lightx2v.models.networks.magi2 import checkpoint_io
     from lightx2v.models.networks.magi2.arch_config import Magi2ArchConfig
     from lightx2v.models.runners.magi2 import config
+    from lightx2v_platform.ops import magi2
+    from lightx2v_platform.ops.magi2 import hygon_dcu
 
     monkeypatch.setattr(config, "_require_path", lambda path, label: path)
     monkeypatch.setattr(config, "merge_config", lambda defaults, deployment: defaults | deployment)
@@ -67,6 +69,14 @@ def test_sp16_topology(monkeypatch, tmp_path):
         parallel = dict({"seq_p_size": 16, "hygon_all_to_all": "hybrid"}, **options)
         return config.load_config({"model_path": str(tmp_path), "attn_type": attention, "parallel": parallel})["parallel"]
 
+    monkeypatch.setattr(magi2, "backend", None)
+    with pytest.raises(ValueError, match="attn_type"):
+        load()
+    with pytest.raises(ValueError, match="magi2_reference_precision"):
+        magi2.configure({"magi2_reference_precision": True})
+
+    monkeypatch.setattr(magi2, "backend", hygon_dcu)
+    magi2.configure({"magi2_reference_precision": True})
     assert load()["ep_size"] == 16
     assert load(hygon_all_to_all="kv")["ep_size"] == 16
     with pytest.raises(ValueError, match="SP=EP=16"):
@@ -128,7 +138,10 @@ class _ReferenceAttention:
 
 
 def _run_attention(rank, url):
-    from lightx2v.models.networks.magi2 import kernels
+    from lightx2v.common.ops.attn.ulysses_a2a_quant import start_exchange
+    from lightx2v.models.networks.magi2 import kernels as shared
+    from lightx2v_platform.base.global_var import PLATFORM
+    from lightx2v_platform.ops.magi2.hygon_dcu import kernels
     from lightx2v_platform.registry_factory import PLATFORM_ATTN_WEIGHT_REGISTER
 
     torch.set_num_threads(1)
@@ -136,7 +149,18 @@ def _run_attention(rank, url):
     try:
         backend = "flash_attn_hygon_dcu"
         PLATFORM_ATTN_WEIGHT_REGISTER[backend] = _ReferenceAttention
-        key = kernels.register_process_group(dist.group.WORLD, "kv")
+        flat_key = shared.register_process_group(dist.group.WORLD)
+        hybrid_key = kernels.register_exchange(dist.group.WORLD, "hybrid")
+        kv_key = kernels.register_exchange(dist.group.WORLD, "kv")
+        assert len({flat_key, hybrid_key, kv_key}) == 3
+        assert kernels.register_exchange(dist.group.WORLD, "kv") == kv_key
+        assert kernels.get_ep_exchange(flat_key) is None
+        assert shared.get_ep_exchange(flat_key) is start_exchange
+        send = torch.arange(16) + 16 * rank
+        dispatch = shared.get_ep_exchange(kv_key) if PLATFORM == "hygon_dcu" else kernels.get_ep_exchange(kv_key)
+        assert torch.equal(dispatch(send, dist.group.WORLD, None)(), torch.arange(16) * 16 + rank)
+        with pytest.raises(ValueError, match="unquantized"):
+            dispatch(send, dist.group.WORLD, "fp8")
         rows, heads, kv_heads, dim = 3, 64, 8, 8
         length = rows * 16
         rng = torch.Generator().manual_seed(42)
@@ -149,10 +173,9 @@ def _run_attention(rank, url):
         shard = slice(rank * rows, (rank + 1) * rows)
         for valid in (length, length - 1, length - 11, length // 2, 1):
             args = sinks, valid, 3, heads, kv_heads, dim, 1e-6, dim**-0.5
-            expected = kernels.magi2_sink_attn_qkv_op(qkv, gate, qn, kn, rope, ids, *args, 0, backend)
-            for mode in ("hybrid", "kv"):
-                kernels._PG_EXCHANGES[key].mode = mode
-                got = kernels.magi2_sink_attn_qkv_op(qkv[shard], gate[shard], qn, kn, rope[shard], ids[shard], *args, key, backend)
+            expected = kernels.hygon_attention(qkv, gate, qn, kn, rope, ids, *args, 0)
+            for transport_key in (flat_key, hybrid_key, kv_key):
+                got = kernels.hygon_attention(qkv[shard], gate[shard], qn, kn, rope[shard], ids[shard], *args, transport_key)
                 torch.testing.assert_close(got, expected[shard], rtol=0, atol=0)
     finally:
         dist.destroy_process_group()

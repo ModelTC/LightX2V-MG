@@ -11,7 +11,7 @@ import torch
 import torch.distributed as dist
 from loguru import logger
 
-from lightx2v.models.networks.magi2.kernels import clear_magi2_runtime_caches, register_process_group
+from lightx2v.models.networks.magi2.kernels import clear_magi2_runtime_caches
 from lightx2v.models.networks.magi2.output_spec import MAGI2_AUDIO_SAMPLE_RATE
 from lightx2v.models.runners.base_runner import BaseRunner
 from lightx2v.server.metrics import monitor_cli
@@ -21,7 +21,7 @@ from lightx2v.utils.parallel import get_rank_and_world_size
 from lightx2v.utils.profiler import ProfilingContext4DebugL1, ProfilingContext4DebugL2
 from lightx2v.utils.video_io import DEFAULT_X264_OPTIONS, add_x264_stream, atomic_video_output, write_video_chunks
 from lightx2v_platform.base.global_var import AI_DEVICE
-from lightx2v_platform.ops.magi2 import backend, select_runner_method
+from lightx2v_platform.ops.magi2 import get_extension, select_runner_method
 
 torch_device_module = getattr(torch, AI_DEVICE)
 
@@ -125,23 +125,21 @@ class Magi2BaseRunner(BaseRunner):
                 if self.global_rank in ep_ranks:
                     self.ep_group = pg_ep
 
-        mode = (self.config.get("parallel") or {}).get("hygon_all_to_all", "flat")
-        if mode != "flat":
-            # Create collectives before rank-specific model loading can fail.
-            if self.sp_group is None or self.sp_group is not self.ep_group:
-                raise ValueError("Hierarchical exchange requires a shared SP/EP group")
-            register_process_group(self.sp_group, mode)
-
-        if backend is not None:
-            self.host_group = backend.runner.create_host_group(self.world_size)
+        create_host_group = get_extension("runner", "create_host_group")
+        if create_host_group is not None:
+            self.host_group = create_host_group(self.world_size)
 
         logger.info(f"[{self.config.get('model_cls', 'magi2')} rank={self.global_rank}] topology: world={self.world_size}, cfg={self.cfg_p_size}, sp={sp_size}, ep={ep_size}")
 
     def init_modules(self) -> None:
         self._init_parallel_groups()
         self.init_scheduler()
-        with self._sync_stage("load_model"):
+        with self._model_load_stage():
             self.load_model()
+
+    @select_runner_method
+    def _model_load_stage(self):
+        return self._sync_stage("load_model")
 
     @contextmanager
     def _sync_stage(self, label: str):
@@ -151,13 +149,6 @@ class Magi2BaseRunner(BaseRunner):
             yield
         except Exception as exc:
             error = exc
-        if self.world_size > 1 and self.config.get("magi2_hygon_pin_experts", False):
-            # Registering hundreds of GiB can leave early ranks waiting past the RCCL
-            # watchdog. Exchange load status on the CPU store without enqueuing DCU work.
-            from lightx2v.common.offload.shared_weight_coordinator import coordinate_rank_local_error
-
-            coordinate_rank_local_error(f"MAGI-2 {label}", error)
-            return
         if self.world_size > 1:
             errors: list[str | None] = [None] * self.world_size
             local_msg = None if error is None else f"rank {self.global_rank}: {type(error).__name__}: {error}"

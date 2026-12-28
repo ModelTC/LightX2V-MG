@@ -22,7 +22,6 @@ from lightx2v.models.networks.magi2.infer.feature_caching.taylor_cache import Ma
 from lightx2v.models.networks.magi2.kernels import clear_magi2_runtime_caches
 from lightx2v.models.networks.magi2.magi2_packing import (
     MAGI2_AUDIO_LATENT_FPS,
-    MAGI2_FPS,
     MAGI2_TIME_POS_FPS,
     Magi2OfficialSequence,
     Magi2References,
@@ -443,21 +442,16 @@ class Magi2Runner(Magi2BaseRunner):
             )
         return frames_thwc, audio_waveform, fps
 
+    @select_runner_method
+    def _warmup_rounds(self) -> int:
+        return len(self._WARMUP_SHAPES)
+
+    @select_runner_method
+    def _warmup_shape(self, warmup_index: int):
+        return (*self._WARMUP_SHAPES[warmup_index], ())
+
     def _prepare_warmup_inputs(self, warmup_index: int, task: str):
-        if self.config.get("magi2_warmup_request_shape", False):
-            # Resident deployments warm once at the shape used by the queue.
-            resolution = get_input_value(self.config, "resolution", "720p")
-            aspect_ratio = get_input_value(self.config, "aspect_ratio", "16:9")
-            fps = get_input_value(self.config, "fps", MAGI2_FPS)
-            seconds = float(get_input_value(self.config, "seconds", 10.0))
-            # Explicit geometry overrides a nested default size, as in create_input_info.
-            if "resolution" in self.config or "aspect_ratio" in self.config:
-                size = self.config.get("size")
-            else:
-                size = get_input_value(self.config, "size", [])
-        else:
-            resolution, aspect_ratio, fps, seconds = self._WARMUP_SHAPES[warmup_index]
-            size = None
+        resolution, aspect_ratio, fps, seconds, size = self._warmup_shape(warmup_index)
         width, height = resolve_wh(resolution=resolution, aspect_ratio=aspect_ratio, size=size)
         req_data = {
             "task": task,
@@ -479,7 +473,7 @@ class Magi2Runner(Magi2BaseRunner):
     def run_warmup(self) -> None:
         configured_task = self.config.get("task")
         warmup_task = configured_task if configured_task in ("t2av", "i2av") else "i2av"
-        rounds = 1 if self.config.get("magi2_warmup_request_shape", False) else len(self._WARMUP_SHAPES)
+        rounds = self._warmup_rounds()
         for warmup_index in range(rounds):
             info = self._prepare_warmup_inputs(warmup_index, warmup_task)
             logger.info(

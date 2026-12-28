@@ -12,6 +12,7 @@ from safetensors.torch import save_file
 from lightx2v.common.offload.shared_weight_map import consume_weight
 from lightx2v.models.networks.magi2.arch_config import Magi2ArchConfig
 from lightx2v.models.networks.magi2.checkpoint_io import Magi2ExpertShard, stream_magi2_units
+from lightx2v_platform.ops.magi2.hygon_dcu.checkpoint import HygonCheckpoint
 from lightx2v_platform.ops.offload import hygon_dcu
 
 
@@ -54,6 +55,7 @@ def test_only_streamed_ep_rows_are_pinned(tmp_path, hip, ep_size, pin_dense):
     size = sum(t.nbytes for t in expected)
     device = torch.device("cuda:0")
     cache = hygon_dcu.HygonHostCache(device, size)
+    resident = frozenset({3})
     units = dict(
         stream_magi2_units(
             checkpoint_dir=str(tmp_path),
@@ -62,11 +64,10 @@ def test_only_streamed_ep_rows_are_pinned(tmp_path, hip, ep_size, pin_dense):
             shard=shard,
             param_dtype=torch.bfloat16,
             device=torch.device("meta"),
-            resident_block_indices=frozenset({3}),
+            resident_block_indices=resident,
             adapters_on_device=False,
             pin_cpu=False,
-            materialize_expert=cache.materialize,
-            materialize_dense=cache.materialize_dense if pin_dense else None,
+            checkpoint_adapter=HygonCheckpoint(cache, resident, pin_dense=pin_dense),
         )
     )
     assert cache.registered_bytes == size + cache.dense_bytes

@@ -109,7 +109,7 @@ def test_packed_experts_in_expert_order(failure, heads):
 @pytest.mark.parametrize("heads", [1, 2])
 def test_dtk_expert_path_uses_triton(monkeypatch, heads):
     pytest.importorskip("triton")
-    from lightx2v.models.networks.magi2 import kernels
+    from lightx2v_platform.ops.magi2.hygon_dcu import kernels
 
     device = torch.device("cuda", torch.cuda.current_device())
     rng = torch.Generator(device=device).manual_seed(42)
@@ -125,7 +125,7 @@ def test_dtk_expert_path_uses_triton(monkeypatch, heads):
     w2 = rand(heads * experts, dim, width) * 0.025
 
     def run():
-        return kernels._mh_moe_torch_fallback(x, gate, bias, w13, w2, 8, 5.16, True, "sigmoid", heads, experts, reference_precision=True).float()
+        return kernels.magi2_mh_moe_ranked_op(x, gate, gate, bias, w13, w2, 8, 5.16, True, "sigmoid", heads, experts, reference_precision=True).float()
 
     monkeypatch.delenv("MAGI2_FUSED_COMBINE", raising=False)
     monkeypatch.setenv("MAGI2_FUSED_ACT", "0")

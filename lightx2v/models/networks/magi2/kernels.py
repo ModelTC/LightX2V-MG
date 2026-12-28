@@ -15,7 +15,7 @@ from loguru import logger
 from torch.utils.weak import WeakTensorKeyDictionary
 
 from lightx2v.utils.parallel import is_main_process
-from lightx2v_platform.ops.magi2 import select_kernel
+from lightx2v_platform.ops.magi2 import get_extension, select_kernel
 from lightx2v_platform.ops.mm import w8a8
 
 from . import sage2_dispatch
@@ -59,6 +59,10 @@ SWIGLU7_ALPHA = 1.702
 SWIGLU7_LIMIT = 7.0
 ROUTE_NORM_EPS = 1e-12
 
+_is_capturing = select_kernel(torch.cuda.is_current_stream_capturing, "is_current_stream_capturing")
+_mhc_triton_device = get_extension("kernels", "mhc_triton_device")
+_clone_mhc_views = get_extension("kernels", "clone_mhc_views", False)
+
 
 # ---------------------------------------------------------------------------
 # 1. Process Group & Runtime Cache Helpers
@@ -66,7 +70,6 @@ ROUTE_NORM_EPS = 1e-12
 
 _PG_REGISTRY: dict[int, dist.ProcessGroup] = {}
 _PG_TO_KEY: dict[tuple[int, str], int] = {}
-_PG_EXCHANGES = {}
 _STAGING_BUFFER_CACHE: dict[tuple, torch.Tensor] = {}
 _NUM_SMS_CACHE: dict[int, int] = {}
 _TRITON_ALLOC_SET = False
@@ -78,19 +81,14 @@ _V2_MHC_W_PAD_CACHE = WeakTensorKeyDictionary()
 _QKV_G_FUSED_CACHE = WeakTensorKeyDictionary()
 
 
-def register_process_group(group: dist.ProcessGroup | None, mode: str = "flat") -> int:
+def register_process_group(group: dist.ProcessGroup | None, *, transport: str = "flat") -> int:
     """Register a ProcessGroup and return a stable integer key for custom_op args."""
     if group is None:
         return 0
-    # The same mesh can be reused by a runner with a different transport.
-    obj_id = (id(group), mode)
+    obj_id = (id(group), transport)
     if obj_id in _PG_TO_KEY:
         return _PG_TO_KEY[obj_id]
     key = len(_PG_REGISTRY) + 1
-    if mode != "flat":
-        from lightx2v_platform.ops.a2a.hygon_dcu import HygonMagi2Exchange
-
-        _PG_EXCHANGES[key] = HygonMagi2Exchange(group, mode)
     _PG_REGISTRY[key] = group
     _PG_TO_KEY[obj_id] = key
     return key
@@ -100,15 +98,6 @@ def _get_process_group(key: int) -> dist.ProcessGroup | None:
     if key <= 0:
         return None
     return _PG_REGISTRY[key]
-
-
-def start_magi2_ep_exchange(send, group_key, scheme=None, *, target=None):
-    exchange = _PG_EXCHANGES.get(group_key)
-    if exchange is not None:
-        return exchange.start(send, target=target)
-    from lightx2v.common.ops.attn.ulysses_a2a_quant import start_exchange
-
-    return start_exchange(send, _get_process_group(group_key), scheme, target=target)
 
 
 def _ensure_triton_allocator(device: torch.device) -> int:
@@ -338,16 +327,18 @@ def magi2_split_bf16x3(w: torch.Tensor) -> torch.Tensor:
 @select_kernel
 def get_gate_bf16x3(gate_fp32: torch.Tensor) -> torch.Tensor:
     """Return cached BF16x3 decomposition of an FP32 router gate parameter."""
-    # Inference tensors have no version counter. Offload slots reuse the
-    # same storage for different blocks, so pointer identity is insufficient.
-    cacheable = not gate_fp32.is_inference() and not torch.cuda.is_current_stream_capturing()
-    if cacheable:
-        key = (gate_fp32.data_ptr(), gate_fp32._version, tuple(gate_fp32.shape), gate_fp32.device)
-        cached = _GATE_BF16X3_CACHE.get(gate_fp32)
-        if cached is not None and cached[0] == key:
-            return cached[1]
+    try:
+        ver = gate_fp32._version
+    except RuntimeError:
+        ver = 0
+    key = (gate_fp32.data_ptr(), ver, tuple(gate_fp32.shape), gate_fp32.device)
+    # Offload overwrites slot weights. Capture the conversion itself on every replay.
+    capturing = _is_capturing()
+    cached = _GATE_BF16X3_CACHE.get(gate_fp32)
+    if not capturing and cached is not None and cached[0] == key:
+        return cached[1]
     gate3 = magi2_split_bf16x3(gate_fp32)
-    if cacheable:
+    if not capturing:
         _GATE_BF16X3_CACHE[gate_fp32] = (key, gate3)
     return gate3
 
@@ -1100,18 +1091,9 @@ def _mh_moe_torch_fallback(
     score_func: str,
     num_heads: int,
     num_experts: int,
-    reference_precision: bool = False,
 ) -> torch.Tensor:
     num_tokens, _, head_dim = tokens.shape
-    topk_ids, topk_weights = _route_tokens_torch(tokens, gate, expert_bias, top_k, route_scale, route_norm, score_func, num_heads, num_experts, reference_precision)
-    hygon_bf16 = os.getenv("PLATFORM") == "hygon_dcu" and w13.dtype == w2.dtype == torch.bfloat16
-
-    if hygon_bf16 and reference_precision and num_heads in (1, 2) and tokens.is_cuda and os.getenv("MAGI2_FUSED_COMBINE") == "1":
-        from lightx2v_platform.ops.moe.hygon_dcu.magi2 import try_packed_heads
-
-        result = try_packed_heads(tokens, topk_ids, topk_weights, w13, w2, num_experts, _swiglu7_interleaved_torch, swiglu7_interleaved, _combine_kernel)
-        if result is not None:
-            return result
+    topk_ids, topk_weights = _route_tokens_torch(tokens, gate, expert_bias, top_k, route_scale, route_norm, score_func, num_heads, num_experts)
 
     out = torch.zeros((num_heads, num_tokens, head_dim), dtype=torch.float32, device=tokens.device)
     for h in range(num_heads):
@@ -1125,26 +1107,16 @@ def _mh_moe_torch_fallback(
         counts = torch.bincount(flat_ids, minlength=num_experts).tolist()
         tok_idx = order // top_k
         gathered = h_tok.index_select(0, tok_idx).bfloat16()
-        if hygon_bf16:
-            from lightx2v_platform.ops.moe.hygon_dcu.magi2 import batched_experts
-
-            y_sorted = batched_experts(gathered, flat_ids[order], counts, w13_h, w2_h, _swiglu7_interleaved_torch, swiglu7_interleaved)
-        else:
-            splits = torch.split(gathered, counts, dim=0)
-            res_chunks = []
-            for e_idx, chunk in enumerate(splits):
-                if chunk.shape[0] == 0:
-                    res_chunks.append(chunk)
-                    continue
-                gu = F.linear(chunk, w13_h[e_idx].bfloat16())
-                act = _swiglu7_interleaved_torch(gu)
-                res_chunks.append(F.linear(act, w2_h[e_idx].bfloat16()))
-            y_sorted = torch.cat(res_chunks, dim=0)
-        if reference_precision:
-            # Match the reference FP32 reduction in expert order, before the BF16 cast.
-            weights = h_w.flatten().index_select(0, order)
-            out[h].index_add_(0, tok_idx, y_sorted.float() * weights[:, None])
-            continue
+        splits = torch.split(gathered, counts, dim=0)
+        res_chunks = []
+        for e_idx, chunk in enumerate(splits):
+            if chunk.shape[0] == 0:
+                res_chunks.append(chunk)
+                continue
+            gu = F.linear(chunk, w13_h[e_idx].bfloat16()).float()
+            act = _swiglu7_interleaved_torch(gu).bfloat16()
+            res_chunks.append(F.linear(act, w2_h[e_idx].bfloat16()))
+        y_sorted = torch.cat(res_chunks, dim=0)
         y_orig = torch.empty_like(y_sorted)
         y_orig[order] = y_sorted
         y_orig = y_orig.view(num_tokens, top_k, head_dim).float() * h_w.unsqueeze(-1)
@@ -1216,7 +1188,7 @@ def magi2_mh_moe_ranked_op(
             return out if out is not None else torch.empty_like(tokens)
     if fp8 or nvfp4:
         raise ValueError("MAGI-2 quantized routed experts require supported CUDA ranked routing with BF16 tokens and sigmoid scores")
-    return _mh_moe_torch_fallback(tokens, gate_fp32, expert_bias, w13, w2, top_k, route_scale, route_norm, score_func, num_heads, num_experts, reference_precision)
+    return _mh_moe_torch_fallback(tokens, gate_fp32, expert_bias, w13, w2, top_k, route_scale, route_norm, score_func, num_heads, num_experts)
 
 
 @magi2_mh_moe_ranked_op.register_fake
@@ -1257,6 +1229,19 @@ def magi2_fp8_split_op(h: torch.Tensor, weight: torch.Tensor, scale: torch.Tenso
 def _magi2_fp8_split_fake(h, weight, scale, bias, qmax):
     scale_shape = (h.shape[0], 1) if qmax is None else (h.shape[0],)
     return h.new_empty((h.shape[0], weight.shape[1])), h.new_empty(h.shape, dtype=torch.float8_e4m3fn), h.new_empty(scale_shape, dtype=torch.float32)
+
+
+@lru_cache(maxsize=None)
+def get_ep_exchange(group_key: int):
+    """Resolve the transport once per group, outside the chunk loop."""
+    resolve = get_extension("kernels", "get_ep_exchange")
+    if resolve is not None:
+        exchange = resolve(group_key)
+        if exchange is not None:
+            return exchange
+    from lightx2v.common.ops.attn.ulysses_a2a_quant import start_exchange
+
+    return start_exchange
 
 
 def combine_moe_outputs(routed: torch.Tensor, shared: torch.Tensor, specific: torch.Tensor, *, shared_first: bool) -> torch.Tensor:
@@ -1355,7 +1340,10 @@ def magi2_ep_moe_overlapped_op(
 
     if ep_size == 1:
         owned = moe_in.view(num_tokens, local_num_heads, head_dim)
-        return combine_moe_outputs(_merge(_routed(owned).reshape(num_tokens, moe_hidden)), _shared(), _run_per_modality_shared(), shared_first=reference_precision)
+        # Keep the first sum before the next projection on the default path.
+        if reference_precision:
+            return _merge(_routed(owned).reshape(num_tokens, moe_hidden)) + (_shared() + _run_per_modality_shared())
+        return _merge(_routed(owned).reshape(num_tokens, moe_hidden)) + _shared() + _run_per_modality_shared()
 
     # Decode return traffic directly into token-major slices, ready for merge.
     heads = moe_in.view(num_tokens, ep_size, local_num_heads, head_dim)
@@ -1363,8 +1351,10 @@ def magi2_ep_moe_overlapped_op(
     chunk = (ep_chunk_size or num_tokens) if overlap_ep else num_tokens
     chunks = heads.split(chunk)
 
+    start_exchange = get_ep_exchange(ep_group_key)
+
     def dispatch(part):
-        return start_magi2_ep_exchange(part.transpose(0, 1), ep_group_key, ep_quant_scheme)
+        return start_exchange(part.transpose(0, 1), ep_group, ep_quant_scheme)
 
     receive = dispatch(chunks[0])
     if overlap_ep:
@@ -1383,14 +1373,16 @@ def magi2_ep_moe_overlapped_op(
         if finish is not None:
             finish()
         target = full.narrow(0, i * chunk, len(part)).transpose(0, 1)
-        finish = start_magi2_ep_exchange(routed.view_as(target), ep_group_key, ep_quant_scheme, target=target)
+        finish = start_exchange(routed.view_as(target), ep_group, ep_quant_scheme, target=target)
         del routed
     if overlap_ep:
         per_mod = _run_per_modality_shared()
     finish()
     if not overlap_ep:
         per_mod = _run_per_modality_shared()
-    return combine_moe_outputs(_merge(full.view(num_tokens, moe_hidden)), agnostic, per_mod, shared_first=reference_precision)
+    if reference_precision:
+        return _merge(full.view(num_tokens, moe_hidden)) + (agnostic + per_mod)
+    return _merge(full.view(num_tokens, moe_hidden)) + agnostic + per_mod
 
 
 @magi2_ep_moe_overlapped_op.register_fake
@@ -1657,6 +1649,8 @@ def magi2_mhc_pre_norm_fused_op(
         else:
             w2 = out_norm_weight.float().view(out_num_modality, hidden).index_select(0, modality_ids)
             x_norm = (xf * w2).to(streams.dtype)
+        if _clone_mhc_views:
+            h_post, h_res = h_post.clone(), h_res.clone()
         return x_norm, h_post, h_res.view(tokens, num_stream, num_stream)
 
     if not streams.is_contiguous():
@@ -1931,14 +1925,16 @@ def _get_v2_mhc_w_pad(proj_weight: torch.Tensor, num_modality: int) -> tuple[tor
     """Pack FP32 mHC proj weight [M * 24, K] -> (w_hi, w_lo) each [M, K, 32] bf16 (exact FP32-precision split)."""
     total_out, k_dim = proj_weight.shape
     n_cols = total_out // num_modality
-    # Inference tensors have no version counter. Offload slots reuse the
-    # same storage for different blocks, so pointer identity is insufficient.
-    cacheable = not proj_weight.is_inference() and not torch.cuda.is_current_stream_capturing()
-    if cacheable:
-        key = (proj_weight.data_ptr(), proj_weight._version, num_modality, proj_weight.device)
-        cached = _V2_MHC_W_PAD_CACHE.get(proj_weight)
-        if cached is not None and cached[0] == key:
-            return cached[1]
+    try:
+        ver = proj_weight._version
+    except RuntimeError:
+        ver = 0
+    key = (proj_weight.data_ptr(), ver, num_modality, proj_weight.device)
+    # Offload overwrites slot weights. Capture the conversion itself on every replay.
+    capturing = _is_capturing()
+    cached = _V2_MHC_W_PAD_CACHE.get(proj_weight)
+    if not capturing and cached is not None and cached[0] == key:
+        return cached[1]
     w_t = proj_weight.float().view(num_modality, n_cols, k_dim).transpose(1, 2)
     w_hi = torch.zeros((num_modality, k_dim, 32), dtype=torch.bfloat16, device=proj_weight.device)
     w_lo = torch.zeros((num_modality, k_dim, 32), dtype=torch.bfloat16, device=proj_weight.device)
@@ -1947,7 +1943,7 @@ def _get_v2_mhc_w_pad(proj_weight: torch.Tensor, num_modality: int) -> tuple[tor
     w_hi[:, :, :n_cols].copy_(hi)
     w_lo[:, :, :n_cols].copy_(lo)
     pair = (w_hi, w_lo)
-    if cacheable:
+    if not capturing:
         _V2_MHC_W_PAD_CACHE[proj_weight] = (key, pair)
     return pair
 
@@ -1967,7 +1963,7 @@ def magi2_v2_mhc_pre_norm_fused_op(
     tokens, num_stream, hidden = streams.shape
     k_dim = num_stream * hidden
     block_c = triton.next_power_of_2(hidden)
-    if not streams.is_cuda or num_stream != 4 or k_dim % 128 or streams.dtype != torch.bfloat16 or block_c > 8192:
+    if not (streams.is_cuda or streams.device.type == _mhc_triton_device) or num_stream != 4 or k_dim % 128 or streams.dtype != torch.bfloat16 or block_c > 8192:
         flat = streams.reshape(tokens, k_dim).float()
         rms = flat * torch.rsqrt(flat.pow(2).mean(-1, keepdim=True) + mhc_eps)
         n_cols = proj_weight.shape[0] // mhc_num_modality
@@ -1988,6 +1984,8 @@ def magi2_v2_mhc_pre_norm_fused_op(
         else:
             w2 = out_norm_weight.float().view(out_num_modality, hidden).index_select(0, modality_ids)
             x_norm = (xf * w2).to(streams.dtype)
+        if _clone_mhc_views:
+            h_post, h_res = h_post.clone(), h_res.clone()
         return x_norm, h_post, h_res.view(tokens, num_stream, num_stream)
 
     if not streams.is_contiguous():
@@ -2090,7 +2088,7 @@ def magi2_v2_mhc_sinkhorn_mix_output_op(
 def mix_residual_streams(streams, block_out, h_post, h_res, sinkhorn_iters, eps, *, inplace=False):
     # One program reads all four streams for its own token and channel tile before writing.
     tokens, num_stream, hidden = streams.shape
-    if not streams.is_cuda or num_stream != 4:
+    if not (streams.is_cuda or streams.device.type == _mhc_triton_device) or num_stream != 4:
         post = (2.0 * torch.sigmoid(h_post.float())).to(streams.dtype).float()
         m = torch.softmax(h_res.float().view(tokens, num_stream, num_stream), dim=-1) + eps
         for _ in range(sinkhorn_iters):
@@ -2560,13 +2558,10 @@ def _gate_received(recv_buf, gate):
 
 
 @lru_cache(maxsize=1)
-def _warn_fa_fallback(attn_type):
+def _warn_fa3_fallback():
     if is_main_process():
-        if attn_type == "flash_attn_hygon_dcu":
-            reason = "Hygon FlashAttention with FP32 LSE is unavailable"
-        else:
-            reason = "flash_attn_interface is unavailable" if not _HAS_FA3_INTERFACE else "FlashAttention 3 requires a Hopper GPU"
-        logger.warning("[magi2] {}. Using the PyTorch reference attention instead of {}. Long sequences can be extremely slow.", reason, attn_type)
+        reason = "flash_attn_interface is unavailable" if not _HAS_FA3_INTERFACE else "FlashAttention 3 requires a Hopper GPU"
+        logger.warning("[magi2] {}. Using the PyTorch reference attention instead of flash_attn3. Long sequences can be extremely slow.", reason)
 
 
 def _run_fa_with_sinks(
@@ -2576,38 +2571,25 @@ def _run_fa_with_sinks(
     sinks_local: torch.Tensor | None,
     used_tokens: int,
     softmax_scale: float,
-    attn_type: str = "flash_attn3",
-    query_start: int = 0,
 ) -> torch.Tensor:
     total_tokens, num_heads, head_dim = q.shape
-    # With host-local queries only K/V span the entire sequence. Trim K/V
-    # globally and Q locally so padding never contributes to the denominator.
-    used_kv = used_tokens if 0 < used_tokens <= k.shape[0] else k.shape[0]
-    used = min(total_tokens, used_kv - query_start)
+    used = used_tokens if 0 < used_tokens <= total_tokens else total_tokens
     if used <= 0:
         return q.new_zeros(total_tokens, num_heads, head_dim)
 
-    result = None
-    if attn_type == "flash_attn_hygon_dcu":
-        from lightx2v_platform.registry_factory import PLATFORM_ATTN_WEIGHT_REGISTER
-
-        result = PLATFORM_ATTN_WEIGHT_REGISTER[attn_type].apply_with_lse(q[:used], k[:used_kv], v[:used_kv], softmax_scale)
-    elif _HAS_FA3_INTERFACE and q.is_cuda and torch.cuda.get_device_capability(q.device)[0] == 9:
+    if _HAS_FA3_INTERFACE and q.is_cuda and torch.cuda.get_device_capability(q.device)[0] == 9:
         out_raw, lse, *_ = _fa3_func(
             q[None, :used],
-            k[None, :used_kv],
-            v[None, :used_kv],
+            k[None, :used],
+            v[None, :used],
             softmax_scale=softmax_scale,
             causal=False,
             return_attn_probs=True,
         )
-        result = out_raw[0], lse[0].transpose(0, 1)
-
-    if result is not None:
-        out_raw, lse_t = result
-        out_raw = out_raw.view(used, num_heads, head_dim)
+        out_raw = out_raw[0]
         if sinks_local is not None:
             # A virtual key with logit sink and zero value scales the live attention.
+            lse_t = lse[0].transpose(0, 1)
             scale = torch.sigmoid(lse_t.float() - sinks_local.float().unsqueeze(0)).unsqueeze(-1)
             out_raw = (out_raw.float() * scale).to(q.dtype)
         if used < total_tokens:
@@ -2616,7 +2598,12 @@ def _run_fa_with_sinks(
             return full
         return out_raw
 
-    _warn_fa_fallback(attn_type)
+    _warn_fa3_fallback()
+    return _reference_attention_with_sinks(q, k, v, sinks_local, used, used, softmax_scale)
+
+
+def _reference_attention_with_sinks(q, k, v, sinks_local, used, used_kv, softmax_scale):
+    total_tokens, num_heads, head_dim = q.shape
     out = q.new_zeros(total_tokens, num_heads, head_dim)
     repeat = num_heads // k.shape[1]
     k_seg = k[:used_kv].repeat_interleave(repeat, dim=1) if repeat > 1 else k[:used_kv]
@@ -2794,29 +2781,9 @@ def magi2_sink_attn_qkv_op(
         if peers == num_kv and peers > 1 and num_q % (peers * sp_head_chunk) == 0 and head_dim == 128 and qkv.is_cuda and 64 <= rope.size(-1) <= 128 and rope.size(-1) % 2 == 0:
             send = _pack_sp_heads(qkv.contiguous(), q_norm_w, k_norm_w, rope, modality_ids, num_modality, num_q, num_kv, head_dim, eps, peers)
             return _pipelined_sp_attention(send, gate, sinks_arg, used_tokens, softmax_scale, sp_group, seq_p_quant_scheme, sp_head_chunk, scale_candidates)
-    exchange = _PG_EXCHANGES.get(sp_group_key)
-    kv_exchange = exchange if exchange is not None and exchange.mode == "kv" else None
-    if kv_exchange is not None:
-        # Keep Q and the attention output on their originating host. Both SP8
-        # subgroups own the same eight query heads per lane, sharing one KV head.
-        sp_group = kv_exchange.node
-        exchange = None
-    if sinks_arg is not None and (exchange is not None or kv_exchange is not None):
-        local_q = num_q // dist.get_world_size(sp_group)
-        if sinks_arg.numel() == num_q:
-            start = dist.get_rank(sp_group) * local_q
-            sinks_arg = sinks_arg.reshape(-1).narrow(0, start, local_q)
-        elif sinks_arg.numel() != local_q:
-            raise ValueError("MAGI-2 attention needs the sinks for its assigned query heads")
-    q, k, v = _fused_qknorm_rope_sp_prep(qkv, q_norm_w, k_norm_w, rope, modality_ids, num_modality, num_q, num_kv, head_dim, eps, sp_group, seq_p_quant_scheme, exchange)
+    q, k, v = _fused_qknorm_rope_sp_prep(qkv, q_norm_w, k_norm_w, rope, modality_ids, num_modality, num_q, num_kv, head_dim, eps, sp_group, seq_p_quant_scheme)
     if attn_type == "flash_attn3":
         out = _flash_with_sinks(q, k, v, sinks_arg, used_tokens, softmax_scale)
-    elif attn_type == "flash_attn_hygon_dcu":
-        query_start = 0
-        if kv_exchange is not None:
-            k, v = kv_exchange.gather_kv(k, v)
-            query_start = kv_exchange.host * q.shape[0]
-        out = _run_fa_with_sinks(q, k, v, sinks_arg, used_tokens, softmax_scale, attn_type, query_start)
     elif attn_type in ("sage_attn2", "sage_attn2_triton"):
         out = _run_sage_with_sinks(q, k, v, sinks_arg, used_tokens, softmax_scale, sp_group, use_triton=attn_type == "sage_attn2_triton", load_balance=sage2_load_balance)
     elif attn_type == "sage_attn2_sparse":
@@ -2829,7 +2796,7 @@ def magi2_sink_attn_qkv_op(
     else:
         raise ValueError(f"Unsupported MAGI-2 attn_type: {attn_type!r}")
     del q, k, v
-    return _fused_sp_out_gate(out, gate, sp_group, seq_p_quant_scheme, exchange)
+    return _fused_sp_out_gate(out, gate, sp_group, seq_p_quant_scheme)
 
 
 @magi2_sink_attn_qkv_op.register_fake

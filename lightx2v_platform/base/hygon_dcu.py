@@ -16,6 +16,7 @@ class HygonDcuDevice:
     """
 
     name = "hygon_dcu"
+    magi2_backend = "lightx2v_platform.ops.magi2.hygon_dcu"
 
     @staticmethod
     def init_device_env():
