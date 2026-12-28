@@ -211,8 +211,8 @@ class _Magi2BaseTransformerInfer(BaseTransformerInfer):
                 self.overlap_ep,
                 mlp_w.modality_specific_shared_expert_fc1.fp8_scales if moe.fp8 else [],
                 mlp_w.modality_specific_shared_expert_fc2.fp8_scales if moe.fp8 else [],
-                moe.w13_scale.tensor if moe.fp8 else None,
-                moe.w2_scale.tensor if moe.fp8 else None,
+                moe.w13_scale.tensor if moe.has_scales else None,
+                moe.w2_scale.tensor if moe.has_scales else None,
                 mlp_w.merge_linear.weight_scale if moe.fp8 else None,
                 mlp_w.shared_expert_fc1.weight_scale if moe.fp8 else None,
                 mlp_w.shared_expert_fc2.weight_scale if moe.fp8 else None,
@@ -246,8 +246,8 @@ class _Magi2BaseTransformerInfer(BaseTransformerInfer):
                 arch.moe_score_func,
                 local_num_heads,
                 arch.moe_num_experts,
-                moe.w13_scale.tensor if moe.fp8 else None,
-                moe.w2_scale.tensor if moe.fp8 else None,
+                moe.w13_scale.tensor if moe.has_scales else None,
+                moe.w2_scale.tensor if moe.has_scales else None,
                 self.fp8_qmax,
             ).reshape(num_tokens, moe_hidden)
             routed = mlp_w.merge_linear.apply(routed)
@@ -282,8 +282,8 @@ class _Magi2BaseTransformerInfer(BaseTransformerInfer):
             arch.moe_score_func,
             local_num_heads,
             arch.moe_num_experts,
-            moe.w13_scale.tensor if moe.fp8 else None,
-            moe.w2_scale.tensor if moe.fp8 else None,
+            moe.w13_scale.tensor if moe.has_scales else None,
+            moe.w2_scale.tensor if moe.has_scales else None,
             self.fp8_qmax,
         )
         send_undisp = moe_out.view(self.ep_size, num_tokens, local_num_heads, head_dim).contiguous()

@@ -23,10 +23,12 @@ from lightx2v.models.video_encoders.hf.wan.vae_2_2 import Wan2_2_VAE, convert_to
 from lightx2v.utils.envs import GET_USE_CHANNELS_LAST_3D
 from lightx2v.utils.registry_factory import COMPILE_BACKEND_REGISTER
 from lightx2v_platform.base.global_var import AI_DEVICE
-from lightx2v_platform.ops.magi2 import backend
+from lightx2v_platform.ops.magi2 import get_extension
 
 torch_device_module = getattr(torch, AI_DEVICE)
-_collect_windows = backend.turbo_vae.collect_windows if backend is not None else None
+_collect_windows = get_extension("turbo_vae", "collect_windows", None)
+_collect_host_windows = get_extension("turbo_vae", "collect_host_windows", None)
+_upsample_one = get_extension("turbo_vae", "upsample_one", None)
 
 LATENTS_MEAN: tuple[float, ...] = (
     -0.2289,
@@ -143,6 +145,11 @@ def _act_fn(name: str) -> nn.Module:
     raise ValueError(f"Unsupported activation {name!r}")
 
 
+def _select_vae_op(default):
+    return get_extension("turbo_vae", default.__name__, default)
+
+
+@_select_vae_op
 def pad_time_replicate(x: torch.Tensor, kernel_t: int) -> torch.Tensor:
     if kernel_t == 1:
         return x
@@ -152,11 +159,13 @@ def pad_time_replicate(x: torch.Tensor, kernel_t: int) -> torch.Tensor:
     return torch.cat([left, x, right], dim=2)
 
 
+@_select_vae_op
 def rms_norm_channels(x: torch.Tensor, eps: float) -> torch.Tensor:
     variance = x.float().pow(2).mean(dim=1, keepdim=True)
     return (x * torch.rsqrt(variance + eps)).to(x.dtype)
 
 
+@_select_vae_op
 def unpatchify(x: torch.Tensor, patch_size: int) -> torch.Tensor:
     if patch_size == 1:
         return x
@@ -264,6 +273,8 @@ class Magi2TurboUpsample(nn.Module):
 
     def forward(self, x: torch.Tensor, *, is_first_chunk: bool) -> torch.Tensor:
         batch = x.shape[0]
+        if batch == 1 and _upsample_one is not None:
+            return _upsample_one(self, x, is_first_chunk=is_first_chunk)
         if self.temporal:
             x = rearrange(self.time_conv(x), "b (n c) t h w -> b c (t n) h w", n=2)
             if is_first_chunk:
@@ -517,6 +528,16 @@ class Magi2TurboVAE(nn.Module):
         torch._dynamo.mark_dynamic(z_win, 4)
         return self._compiled_decoders[is_first_chunk](z_win)
 
+    @_select_vae_op
+    def _prepare_latents(self, grid_5d, param):
+        return self._unnormalize(grid_5d.float()).to(device=param.device, dtype=param.dtype)
+
+    @_select_vae_op
+    def _decode_window(self, z, param, spec):
+        start, stop, is_first, tl, tr = spec
+        out = self._call_decoder(z[:, :, start:stop], is_first_chunk=is_first)
+        return out[:, :, tl:tr]
+
     def _collect_frames(
         self,
         chunks: list[torch.Tensor],
@@ -575,7 +596,7 @@ class Magi2TurboVAE(nn.Module):
             restore_cpu = True
 
         try:
-            z = self._unnormalize(grid_5d.float()).to(device=param.device, dtype=param.dtype)
+            z = self._prepare_latents(grid_5d, param)
             z, num_padding = self._pad_to_window_grid(z)
             specs = self._window_specs(z.shape[2])
 
@@ -583,18 +604,31 @@ class Magi2TurboVAE(nn.Module):
             world_size = dist.get_world_size() if parallel else 1
             rank = dist.get_rank() if parallel else 0
 
-            if world_size == 1 and _collect_windows is None:
-                chunks = []
-                for start, stop, is_first, tl, tr in specs:
-                    out = self._call_decoder(z[:, :, start:stop], is_first_chunk=is_first)
-                    chunks.append(_to_thwc_uint8_gpu(out[:, :, tl:tr]))
+            if world_size == 1 and _collect_windows is None and _collect_host_windows is None:
+                chunks = [_to_thwc_uint8_gpu(self._decode_window(z, param, spec)) for spec in specs]
             else:
-                local_chunks: dict[int, torch.Tensor] = {}
-                for win_idx, (start, stop, is_first, tl, tr) in enumerate(specs):
-                    if win_idx % world_size != rank:
-                        continue
-                    out = self._call_decoder(z[:, :, start:stop], is_first_chunk=is_first)
-                    local_chunks[win_idx] = _to_thwc_uint8_gpu(out[:, :, tl:tr]).contiguous()
+                local_chunks = {i: _to_thwc_uint8_gpu(self._decode_window(z, param, specs[i])) for i in range(rank, len(specs), world_size)}
+
+                if _collect_host_windows is not None:
+                    device = param.device
+                    if world_size > 1:
+                        # All decoded windows are on the host. Reclaim device memory for the transfer buffer.
+                        torch_device_module.synchronize()
+                        if restore_cpu:
+                            self.to("cpu")
+                            restore_cpu = False
+                        torch_device_module.empty_cache()
+                    return _collect_host_windows(
+                        local_chunks,
+                        specs,
+                        num_sample_frames,
+                        device=device,
+                        latent_hw=z.shape[-2:],
+                        ratio=self.temporal_compression_ratio,
+                        repeat_last_frame=repeat_last_frame,
+                        rank=rank,
+                        world_size=world_size,
+                    )
 
                 if _collect_windows is not None:
                     return _collect_windows(local_chunks, len(specs), num_sample_frames, repeat_last_frame=repeat_last_frame, rank=rank, world_size=world_size)

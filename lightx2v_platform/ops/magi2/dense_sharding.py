@@ -52,16 +52,30 @@ class _ShardedBlocks:
 
         # Only one block is active at a time. All typed views share one allocation.
         largest = max((layout for layout, _ in blocks.values()), key=lambda layout: layout.nbytes)
-        storage = BlockBuffer.allocate(largest, device).storage
+        if device.type == "supa":
+            # SCCL requires native-dtype buffers. A byte allocation reinterpreted
+            # as BF16 has the wrong memory layout on dual-die devices.
+            dtypes = {spec.dtype for layout, _ in blocks.values() for spec in layout.tensors}
+            if len(dtypes) != 1:
+                raise ValueError("SCCL dense weight sharding requires a single projection dtype")
+            dtype = dtypes.pop()
+            storage = torch.empty(largest.nbytes // dtype.itemsize, dtype=dtype, device=device)
+        else:
+            storage = BlockBuffer.allocate(largest, device).storage
+        unit = storage.element_size()
         for i, (layout, leaves) in blocks.items():
-            buffer = BlockBuffer(layout, storage)
             plan = []
             for spec in layout.tensors:
                 leaf = leaves[spec.name]
                 shard = leaf.weight.t() if spec.transpose else leaf.weight
-                src = shard.view(torch.uint8).view(-1)
-                dst = buffer.storage.narrow(0, spec.offset, spec.nbytes)
-                plan.append((leaf, leaf.weight, src, dst, buffer.view(spec, operator=True)))
+                dst = storage.narrow(0, spec.offset // unit, spec.nbytes // unit)
+                if storage.dtype == spec.dtype:
+                    src = shard.view(-1)
+                    full = dst.view(spec.shape)
+                else:
+                    src = shard.view(torch.uint8).view(-1)
+                    full = dst.view(spec.dtype).view(spec.shape)
+                plan.append((leaf, leaf.weight, src, dst, full.t() if spec.transpose else full))
             self._dense_plans[i] = plan
 
     def run_block(self, block_idx, block, *args):

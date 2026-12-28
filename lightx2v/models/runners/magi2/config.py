@@ -51,7 +51,7 @@ def load_config(deployment_config: dict) -> dict:
     import torch.distributed as dist
 
     from lightx2v.models.networks.magi2.checkpoint_io import resolve_magi2_arch_config
-    from lightx2v_platform.ops.magi2 import configure
+    from lightx2v_platform.ops.magi2 import configure, get_extension
 
     model_path = deployment_config.get("model_path")
     if not model_path:
@@ -101,6 +101,7 @@ def load_config(deployment_config: dict) -> dict:
             raise ValueError("Disable Inductor CUDA graphs when capturing MAGI-2 offload slots")
         config["use_cuda_graph"] = True  # Configure NCCL graph support before group initialization.
     attention_backends = ("flash_attn3", "sage_attn2", "sage_attn2_triton", "sage_attn2_sparse", "flashinfer_nvfp4")
+    attention_backends += get_extension("runner", "attention_backends", ())
     if config["attn_type"] not in attention_backends:
         raise ValueError(f"MAGI-2 attn_type must be one of {attention_backends}, got {config['attn_type']!r}")
 
@@ -167,6 +168,9 @@ def load_config(deployment_config: dict) -> dict:
         elif scheme not in (None, "fp8-triton"):
             raise ValueError(f"Unsupported MAGI-2 {component} quantization scheme {scheme!r}")
         configured = config.get(scheme_key)
+        # Online expert quantization consumes a regular BF16 checkpoint.
+        if component == "dit" and scheme is None and configured and configured == get_extension("runner", "online_expert_scheme"):
+            continue
         if configured not in (None, "Default", scheme) or config.get(f"{component}_quantized", bool(scheme)) != bool(scheme):
             raise ValueError(f"{component} quantization settings do not match {index} (scheme={scheme!r})")
         if scheme:

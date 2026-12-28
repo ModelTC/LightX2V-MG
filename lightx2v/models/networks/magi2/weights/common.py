@@ -27,6 +27,8 @@ def make_mm_weight(
         mm_type = "Default-ForceFp32"
     else:
         mm_type = config.get("dit_quant_scheme", "Default")
+        if mm_type == "biren-w8a16-moe":
+            mm_type = "Default"
         if config.get("do_mm_calib", False):
             mm_type = "Calib"
     mm = MM_WEIGHT_REGISTER[mm_type](
@@ -281,10 +283,11 @@ class Magi2DenseMLPWeights(WeightModule):
 class Magi2MultiHeadMoEWeights(WeightModule):
     """EP-sharded Multi-Head MoE router and expert tensor weights."""
 
-    def __init__(self, prefix: str, *, create_cuda_buffer: bool = False, fp8: bool = False) -> None:
+    def __init__(self, prefix: str, *, create_cuda_buffer: bool = False, quant_scheme: str | None = None) -> None:
         super().__init__()
-        self.fp8 = fp8
-        if fp8:
+        self.fp8 = quant_scheme in ("fp8-triton", "fp8-f16-accum")
+        self.has_scales = self.fp8 or quant_scheme == "biren-w8a16-moe"
+        if self.has_scales:
             self.register_parameter("w13_scale", make_tensor_weight(f"{prefix}.experts.w13_weight_scale", create_cuda_buffer=create_cuda_buffer))
             self.register_parameter("w2_scale", make_tensor_weight(f"{prefix}.experts.w2_scale", create_cuda_buffer=create_cuda_buffer))
         self.register_parameter("router_gate", make_tensor_weight(f"{prefix}.router.gate", create_cuda_buffer=create_cuda_buffer))
@@ -348,4 +351,4 @@ class Magi2MoEMLPWeights(WeightModule):
                 create_cuda_buffer=create_cuda_buffer,
             ),
         )
-        self.add_module("moe_mlp", Magi2MultiHeadMoEWeights(f"{prefix}.moe_mlp", create_cuda_buffer=create_cuda_buffer, fp8=config.get("dit_quant_scheme") in ("fp8-triton", "fp8-f16-accum")))
+        self.add_module("moe_mlp", Magi2MultiHeadMoEWeights(f"{prefix}.moe_mlp", create_cuda_buffer=create_cuda_buffer, quant_scheme=config.get("dit_quant_scheme")))

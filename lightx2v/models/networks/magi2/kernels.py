@@ -15,7 +15,7 @@ from loguru import logger
 from torch.utils.weak import WeakTensorKeyDictionary
 
 from lightx2v.utils.parallel import is_main_process
-from lightx2v_platform.ops.magi2 import select_kernel
+from lightx2v_platform.ops.magi2 import get_extension, select_kernel
 from lightx2v_platform.ops.mm import w8a8
 
 from . import sage2_dispatch
@@ -58,6 +58,11 @@ except ImportError:
 SWIGLU7_ALPHA = 1.702
 SWIGLU7_LIMIT = 7.0
 ROUTE_NORM_EPS = 1e-12
+
+_is_capturing = select_kernel(torch.cuda.is_current_stream_capturing, "is_current_stream_capturing")
+_triton_enabled = get_extension("kernels", "triton_enabled", True)
+_mhc_triton_device = get_extension("kernels", "mhc_triton_device")
+_clone_mhc_views = get_extension("kernels", "clone_mhc_views", False)
 
 
 # ---------------------------------------------------------------------------
@@ -329,7 +334,7 @@ def get_gate_bf16x3(gate_fp32: torch.Tensor) -> torch.Tensor:
         ver = 0
     key = (gate_fp32.data_ptr(), ver, tuple(gate_fp32.shape), gate_fp32.device)
     # Offload overwrites slot weights. Capture the conversion itself on every replay.
-    capturing = torch.cuda.is_current_stream_capturing()
+    capturing = _is_capturing()
     cached = _GATE_BF16X3_CACHE.get(gate_fp32)
     if not capturing and cached is not None and cached[0] == key:
         return cached[1]
@@ -1553,6 +1558,16 @@ def _mhc_mix_output_kernel(
     )
 
 
+@select_kernel
+def _mix_input_streams(gate, streams):
+    return torch.einsum("tn,tnc->tc", gate, streams)
+
+
+@select_kernel
+def _mix_output_streams(m, streams, post, block_out):
+    return torch.einsum("tij,tjc->tic", m, streams) + torch.einsum("tn,tc->tnc", post, block_out)
+
+
 def _get_mhc_w_phi_pad(norm_weight: torch.Tensor, phi_fused: torch.Tensor, num_modality: int) -> torch.Tensor:
     k_dim, n_cols = phi_fused.shape
     key = (
@@ -1593,7 +1608,7 @@ def magi2_mhc_pre_norm_fused_op(
     k_dim = num_stream * hidden
     w_phi_pad = _get_mhc_w_phi_pad(mhc_norm_weight, phi_fused, mhc_num_modality)
     block_c = triton.next_power_of_2(hidden)
-    if not streams.is_cuda or num_stream != 4 or k_dim % 128 or streams.dtype != torch.bfloat16 or block_c > 8192:
+    if not _triton_enabled or not streams.is_cuda or num_stream != 4 or k_dim % 128 or streams.dtype != torch.bfloat16 or block_c > 8192:
         flat = streams.reshape(tokens, k_dim).float()
         rms = flat * torch.rsqrt(flat.pow(2).mean(-1, keepdim=True) + mhc_eps)
         n_cols = phi_fused.shape[1]
@@ -1606,7 +1621,7 @@ def magi2_mhc_pre_norm_fused_op(
                 fused[start : start + count] = torch.matmul(rms[start : start + count], w_f[mod])
         h_pre, h_post, h_res = torch.split(fused, [num_stream, num_stream, num_stream * num_stream], dim=-1)
         gate = torch.sigmoid(alpha_pre.float() * matmul_scale * h_pre + bias_pre.float())
-        x_in = torch.einsum("tn,tnc->tc", gate.to(streams.dtype), streams)
+        x_in = _mix_input_streams(gate.to(streams.dtype), streams)
         xf = x_in.float()
         xf = xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + out_norm_eps)
         if out_num_modality == 1:
@@ -1614,6 +1629,8 @@ def magi2_mhc_pre_norm_fused_op(
         else:
             w2 = out_norm_weight.float().view(out_num_modality, hidden).index_select(0, modality_ids)
             x_norm = (xf * w2).to(streams.dtype)
+        if _clone_mhc_views:
+            h_post, h_res = h_post.clone(), h_res.clone()
         return x_norm, h_post, h_res.view(tokens, num_stream, num_stream)
 
     if not streams.is_contiguous():
@@ -1721,16 +1738,14 @@ def magi2_mhc_sinkhorn_mix_output_op(
     eps: float,
 ) -> torch.Tensor:
     tokens, num_stream, hidden = streams.shape
-    if not streams.is_cuda or num_stream != 4:
+    if not _triton_enabled or not streams.is_cuda or num_stream != 4:
         post = 2.0 * torch.sigmoid(alpha_post * matmul_scale * h_post + bias_post)
         h = alpha_res * matmul_scale * h_res.float() + bias_res
         m = torch.exp(h - h.amax(dim=(-2, -1), keepdim=True))
         for _ in range(sinkhorn_iters):
             m = m / (m.sum(dim=-2, keepdim=True) + eps)
             m = m / (m.sum(dim=-1, keepdim=True) + eps)
-        mixed = torch.einsum("tij,tjc->tic", m.to(streams.dtype), streams)
-        written = torch.einsum("tn,tc->tnc", post.to(streams.dtype), block_out)
-        return mixed + written
+        return _mix_output_streams(m.to(streams.dtype), streams, post.to(streams.dtype), block_out)
 
     if not streams.is_contiguous():
         streams = streams.contiguous()
@@ -1894,7 +1909,7 @@ def _get_v2_mhc_w_pad(proj_weight: torch.Tensor, num_modality: int) -> tuple[tor
         ver = 0
     key = (proj_weight.data_ptr(), ver, num_modality, proj_weight.device)
     # Offload overwrites slot weights. Capture the conversion itself on every replay.
-    capturing = torch.cuda.is_current_stream_capturing()
+    capturing = _is_capturing()
     cached = _V2_MHC_W_PAD_CACHE.get(proj_weight)
     if not capturing and cached is not None and cached[0] == key:
         return cached[1]
@@ -1926,7 +1941,7 @@ def magi2_v2_mhc_pre_norm_fused_op(
     tokens, num_stream, hidden = streams.shape
     k_dim = num_stream * hidden
     block_c = triton.next_power_of_2(hidden)
-    if not streams.is_cuda or num_stream != 4 or k_dim % 128 or streams.dtype != torch.bfloat16 or block_c > 8192:
+    if not _triton_enabled or not (streams.is_cuda or streams.device.type == _mhc_triton_device) or num_stream != 4 or k_dim % 128 or streams.dtype != torch.bfloat16 or block_c > 8192:
         flat = streams.reshape(tokens, k_dim).float()
         rms = flat * torch.rsqrt(flat.pow(2).mean(-1, keepdim=True) + mhc_eps)
         n_cols = proj_weight.shape[0] // mhc_num_modality
@@ -1939,7 +1954,7 @@ def magi2_v2_mhc_pre_norm_fused_op(
                 fused[start : start + count] = F.linear(rms[start : start + count], w_f[mod]) + bias.float()
         h_pre, h_post, h_res = torch.split(fused, [num_stream, num_stream, num_stream * num_stream], dim=-1)
         gate = torch.sigmoid(h_pre).to(streams.dtype).float()
-        x_in = torch.einsum("tn,tnc->tc", gate, streams.float()).to(streams.dtype)
+        x_in = _mix_input_streams(gate, streams.float()).to(streams.dtype)
         xf = x_in.float()
         xf = xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + out_norm_eps)
         if out_num_modality == 1:
@@ -1947,6 +1962,8 @@ def magi2_v2_mhc_pre_norm_fused_op(
         else:
             w2 = out_norm_weight.float().view(out_num_modality, hidden).index_select(0, modality_ids)
             x_norm = (xf * w2).to(streams.dtype)
+        if _clone_mhc_views:
+            h_post, h_res = h_post.clone(), h_res.clone()
         return x_norm, h_post, h_res.view(tokens, num_stream, num_stream)
 
     if not streams.is_contiguous():
@@ -2049,16 +2066,14 @@ def magi2_v2_mhc_sinkhorn_mix_output_op(
 def mix_residual_streams(streams, block_out, h_post, h_res, sinkhorn_iters, eps, *, inplace=False):
     # One program reads all four streams for its own token and channel tile before writing.
     tokens, num_stream, hidden = streams.shape
-    if not streams.is_cuda or num_stream != 4:
+    if not _triton_enabled or not (streams.is_cuda or streams.device.type == _mhc_triton_device) or num_stream != 4:
         post = (2.0 * torch.sigmoid(h_post.float())).to(streams.dtype).float()
         m = torch.softmax(h_res.float().view(tokens, num_stream, num_stream), dim=-1) + eps
         for _ in range(sinkhorn_iters):
             m = m / (m.sum(dim=-2, keepdim=True) + eps)
             m = m / (m.sum(dim=-1, keepdim=True) + eps)
         m = m.to(streams.dtype).float()
-        mixed = torch.einsum("tij,tjc->tic", m, streams.float())
-        written = torch.einsum("tn,tc->tnc", post, block_out.float())
-        return (mixed + written).to(streams.dtype)
+        return _mix_output_streams(m, streams.float(), post, block_out.float()).to(streams.dtype)
 
     if not streams.is_contiguous():
         streams = streams.contiguous()
@@ -2144,6 +2159,7 @@ def _magi2_qkvg_linear_fake(
     return x.new_empty((*x.shape[:-1], qkv_weight.shape[0] + g_weight.shape[0]), dtype=qkv_weight.dtype)
 
 
+@select_kernel
 def _sp_exchange(send, group, quant_scheme):
     if quant_scheme:
         from lightx2v.common.ops.attn.ulysses_a2a_quant import quantized_all_to_all
@@ -2422,7 +2438,7 @@ def _fused_qknorm_rope_sp_prep(
     sp_size = 1 if sp_group is None else dist.get_world_size(sp_group)
     seq_local = qkv.shape[0]
     rot_d = rope.shape[-1]
-    if not qkv.is_cuda or head_dim != 128 or rot_d % 2 != 0 or rot_d // 2 > 64 or head_dim - rot_d < 0 or head_dim - rot_d > 64:
+    if not _triton_enabled or not qkv.is_cuda or head_dim != 128 or rot_d % 2 != 0 or rot_d // 2 > 64 or head_dim - rot_d < 0 or head_dim - rot_d > 64:
         q, k, v = _qknorm_rope_pack_torch_fallback(qkv, q_norm_w, k_norm_w, rope, modality_ids, num_modality, num_q, num_kv, head_dim, eps, qkv.dtype)
         if sp_size > 1 and sp_group is not None:
             return _ulysses_packed_qkv_a2a(q, k, v, sp_group, quant_scheme)
@@ -2470,7 +2486,7 @@ def _fused_sp_out_gate(
     seq_full, local_h, head_dim = out.shape
     sp_size = 1 if sp_group is None else dist.get_world_size(sp_group)
     seq_local = seq_full // sp_size
-    if not out.is_cuda or head_dim != 128:
+    if not _triton_enabled or not out.is_cuda or head_dim != 128:
         if sp_size > 1 and sp_group is not None:
             out = _ulysses_out_a2a(out, sp_group, quant_scheme)
         return (out.float() * torch.sigmoid(gate.float()).unsqueeze(-1)).to(out.dtype).reshape(seq_local, sp_size * local_h * head_dim)

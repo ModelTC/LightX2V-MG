@@ -31,7 +31,7 @@ def _get_round_robin_schedule(world_size, rank):
     return tuple(schedule)
 
 
-class TorchUlyssesA2A:
+class _TorchUlyssesA2A:
     """Ulysses all-to-all implemented by ``torch.distributed``."""
 
     @staticmethod
@@ -39,6 +39,10 @@ class TorchUlyssesA2A:
         output_tensor = torch.empty_like(input_tensor)
         work = dist.all_to_all_single(output_tensor, input_tensor, group=group, async_op=async_op)
         return output_tensor, work
+
+
+# Bind once so direct SP/EP calls and the backend factory use the same collective.
+TorchUlyssesA2A = A2A_BACKEND_REGISTER.get("torch", _TorchUlyssesA2A)
 
 
 class RoundRobinUlyssesA2A:
