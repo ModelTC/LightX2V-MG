@@ -1,3 +1,5 @@
+import os
+
 import torch
 import torch.distributed as dist
 
@@ -28,5 +30,6 @@ class MetaxDevice(CudaDevice):
 
     @staticmethod
     def init_parallel_env():
+        local_rank = int(os.environ.get("LOCAL_RANK", os.environ.get("RANK", "0")))
+        torch.cuda.set_device(0 if torch.cuda.device_count() == 1 else local_rank)
         dist.init_process_group(backend="nccl")
-        torch.cuda.set_device(dist.get_rank())

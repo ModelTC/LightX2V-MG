@@ -338,3 +338,19 @@ class SparseFlashAttn4Weight(AttnWeightTemplate):
             workload_stats.record_sparse_attn(q, k, v, sparse_map, self.BLKQ, self.BLKK, operator="spas_flash_attn4", layout="BSHD")
         x = x.reshape(bs * max_seqlen_q, -1)
         return x
+
+
+def flash_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, *, with_lse=False):
+    """Sequence-major attention for one clip, optionally returning per-head log-sum-exp."""
+    from lightx2v_platform.base.global_var import PLATFORM
+
+    if PLATFORM == "metax_cuda":
+        from lightx2v_platform.ops.attn.metax_cuda.metax_flash_attn import flash_attn_func as _flash
+    else:
+        _flash = flash_attn_func_v2
+    if _flash is None:
+        raise RuntimeError(f"FlashAttention is not available on {PLATFORM}")
+    if with_lse:
+        out, lse, _ = _flash(q[None], k[None], v[None], softmax_scale=q.size(-1) ** -0.5, return_attn_probs=True)
+        return out[0], lse[0].T
+    return _flash(q[None], k[None], v[None])[0]

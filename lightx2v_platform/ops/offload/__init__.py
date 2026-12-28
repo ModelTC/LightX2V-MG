@@ -37,3 +37,10 @@ def get_transposed_weight_copy():
     """Optional H2D override for a transposed view of a contiguous CPU matrix."""
     platform = PLATFORM_DEVICE_REGISTER[global_var.PLATFORM]
     return getattr(platform, "copy_transposed_weight_to_device", None)
+
+
+def get_expert_unpacker(device):
+    if global_var.PLATFORM == "metax_cuda" and device.type == "cuda":
+        from .packed_expert import unpack_expert
+
+        return unpack_expert
