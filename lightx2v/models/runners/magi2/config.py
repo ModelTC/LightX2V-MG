@@ -231,9 +231,6 @@ def load_config(deployment_config: dict) -> dict:
         size = parallel["linear_group_size"]
         if not parallel.get("shard_linear") or type(size) is not int or size < 2 or seq_p_size % size:
             raise ValueError("parallel.linear_group_size requires shard_linear and must divide seq_p_size with at least two ranks")
-    devices = config.get("text_encoder_devices", 1)
-    if type(devices) is not int or devices < 1 or (devices > 1 and config["text_encoder_cpu_offload"]):
-        raise ValueError("text_encoder_devices must be positive and requires text_encoder_cpu_offload=false for multiple devices")
 
     chunk = parallel.get("sp_head_chunk", 0)
     if type(chunk) is not int or chunk < 0 or (chunk and (seq_p_size != arch.num_query_groups or arch.num_attention_heads % (seq_p_size * chunk))):

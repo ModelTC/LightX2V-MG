@@ -15,5 +15,7 @@ def staging_buffer(key, shape, dtype, device):
     return buf[:needed].view(shape)
 
 
-def clear_staging_buffers():
-    _BUFFERS.clear()
+def clear_staging_buffers(stream):
+    for key in tuple(_BUFFERS):
+        if key[1] == stream:
+            del _BUFFERS[key]

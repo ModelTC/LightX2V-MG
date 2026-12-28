@@ -132,7 +132,7 @@ class Magi2Runner(Magi2BaseRunner):
 
         if self._rank0_codec:
             if self.is_main_process:
-                self.video_vae = Magi2Conditions(self.config, self.device, self._get_audio_vae())
+                self.video_vae = Magi2Conditions(self.config, self.device)
                 self.turbo_vae = self.video_vae.turbo
             return
 
@@ -398,14 +398,12 @@ class Magi2Runner(Magi2BaseRunner):
             audio_waveform = None
             with ProfilingContext4DebugL1("Run Audio VAE Decoder"):
                 if self.is_main_process and self.scheduler.audio_latents is not None and self.scheduler.audio_latents.numel() > 0:
-                    if self._rank0_codec:
-                        audio_waveform = self.video_vae.decode_audio(self.scheduler.audio_latents)
-                        if not input_info.return_result_tensor:
-                            # Keep only complete AAC packets within the generated video.
-                            packets = int(len(frames_thwc) * self.audio_vae.sample_rate / fps / 1024)
-                            audio_waveform = audio_waveform[:, : packets * 1024]
-                    else:
-                        audio_waveform = self._get_audio_vae().decode(self.scheduler.audio_latents)
+                    codec = self._get_audio_vae()
+                    audio_waveform = codec.decode(self.scheduler.audio_latents)
+                    if self._rank0_codec and not input_info.return_result_tensor:
+                        # Keep only complete AAC packets within the generated video.
+                        packets = int(len(frames_thwc) * codec.sample_rate / fps / 1024)
+                        audio_waveform = audio_waveform[:, : packets * 1024]
 
         return frames_thwc, audio_waveform, fps
 

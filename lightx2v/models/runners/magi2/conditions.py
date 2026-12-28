@@ -8,7 +8,6 @@ import torch
 from PIL import Image
 
 from lightx2v.common.offload.module_adapter import temporary_device_weights
-from lightx2v.models.audio_encoders.hf.magi2 import Magi2EarVAE
 from lightx2v.models.networks.magi2.magi2_packing import tail_frames
 from lightx2v.models.video_encoders.hf.magi2 import load_magi2_turbo_vae
 from lightx2v.models.video_encoders.hf.magi2.base_vae import decode_turbo, load_base_wan_vae, video_pixels
@@ -16,7 +15,7 @@ from lightx2v.models.video_encoders.hf.magi2.turbo_vae import resizecrop
 
 
 class Magi2Conditions:
-    def __init__(self, config: dict, device: torch.device, audio: Magi2EarVAE):
+    def __init__(self, config: dict, device: torch.device):
         self.device = device
         self.offload = config["vae_cpu_offload"]
         self.wan = load_base_wan_vae(config["video_vae_ckpt"], device, self.offload)
@@ -27,7 +26,6 @@ class Magi2Conditions:
             self.wan.compile_encoder()
             if self.turbo is None:
                 self.wan.compile_decoder()
-        self.audio = audio
 
     @contextmanager
     def _active_wan(self, *modules):
@@ -63,7 +61,3 @@ class Magi2Conditions:
             with temporary_device_weights(self.turbo, device=self.device, enabled=self.offload):
                 frames = decode_turbo(self.turbo, video.to(self.device))
         return torch.cat((frames, frames[-1:])) if tail_frames(fps) else frames
-
-    @torch.inference_mode()
-    def decode_audio(self, audio):
-        return self.audio.decode(audio)

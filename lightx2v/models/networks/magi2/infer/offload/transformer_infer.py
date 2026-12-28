@@ -97,6 +97,10 @@ class _Magi2TwoFamilyOffloadMixin:
             self.compute_stream.synchronize()
         if self.load_stream is not None:
             self.load_stream.synchronize()
+            if self._stacked_offload and self.config.get("magi2_pack_experts"):
+                from lightx2v_platform.ops.utils.staging import clear_staging_buffers
+
+                clear_staging_buffers(self.load_stream)
         for _, mgr in self._family_managers:
             mgr.reset_slots()
 
