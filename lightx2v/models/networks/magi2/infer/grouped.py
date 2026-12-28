@@ -5,7 +5,7 @@ import torch
 import torch.nn.functional as F
 
 from lightx2v.common.ops.swiglu7 import swiglu7_pair
-from lightx2v.models.networks.magi2.kernels import _ulysses_out_a2a, _ulysses_packed_qkv_a2a
+from lightx2v.models.networks.magi2.kernels import _route_tokens_torch, _ulysses_out_a2a, _ulysses_packed_qkv_a2a
 from lightx2v.models.networks.magi2.weights.common import grouped_linear
 
 
@@ -80,10 +80,16 @@ def attention(backend, qkv, gate, attn, rope, order, sinks, valid, group, dim):
 
 
 def routed_experts(x, moe, arch, grouped_moe, chunk_size):
-    heads, dim = x.shape[1:]
-    router = moe.router_gate.tensor.view(heads, -1, dim)
-    bias = moe.router_expert_bias.tensor.view(heads, 1, -1)
-    scores = torch.einsum("shd,hed->hse", x.float(), router).sigmoid()
-    ids = (scores + bias).topk(arch.moe_top_k, dim=-1).indices
-    probs = F.normalize(scores.gather(-1, ids), p=1, dim=-1, eps=1e-12)
-    return grouped_moe(x, ids, probs * arch.moe_route_scale, moe.experts_w13.tensor, moe.experts_w2.tensor, chunk_size)
+    ids, probs = _route_tokens_torch(
+        x,
+        moe.router_gate.tensor,
+        moe.router_expert_bias.tensor,
+        arch.moe_top_k,
+        arch.moe_route_scale,
+        arch.moe_route_norm,
+        arch.moe_score_func,
+        x.size(1),
+        arch.moe_num_experts,
+        reference_precision=True,
+    )
+    return grouped_moe(x, ids, probs, moe.experts_w13.tensor, moe.experts_w2.tensor, chunk_size)

@@ -23,6 +23,8 @@ from lightx2v.models.networks.magi2.infer.module_io import (
     Magi2RefinerPreInferOut,
 )
 from lightx2v.models.networks.magi2.kernels import (
+    combine_moe_outputs,
+    get_ep_exchange,
     get_gate_bf16x3,
     get_magi2_sage_attn2,
     get_magi2_sage_attn2_sparse,
@@ -90,6 +92,7 @@ class _Magi2BaseTransformerInfer(BaseTransformerInfer):
         self.overlap_ep = bool((config.get("parallel") or {}).get("overlap_ep", True))
         self.ep_chunk_size = (config.get("parallel") or {}).get("ep_chunk_size")
         self.ep_quant_scheme = (config.get("parallel") or {}).get("ep_quant_scheme")
+        self.reference_precision = self.stacked or config.get("magi2_reference_precision", False)
         self.fp8_qmax = config.get("dit_fp8_activation_qmax")
         self.share_moe_input_quant = config.get("share_moe_input_quant", False)
         # Other architectures may use different GEMMs for fused and standalone FP8.
@@ -233,6 +236,7 @@ class _Magi2BaseTransformerInfer(BaseTransformerInfer):
                 xq,
                 xs,
                 self.ep_chunk_size,
+                self.reference_precision,
             )
 
         # Shared EP schedule for quantized, LoRA and stacked BF16 projections.
@@ -246,27 +250,31 @@ class _Magi2BaseTransformerInfer(BaseTransformerInfer):
             routed = mlp_w.merge_linear.apply(routed)
             agnostic = mlp_w.shared_expert_fc2.apply(self._swiglu7(mlp_w.shared_expert_fc1.apply(h)))
             per_mod = mlp_w.modality_specific_shared_expert_fc2.apply(self._swiglu7(mlp_w.modality_specific_shared_expert_fc1.apply(h, modality_ids)), modality_ids)
-            return routed + (agnostic + per_mod) if self.stacked else routed + agnostic + per_mod
+            return combine_moe_outputs(routed, agnostic, per_mod, shared_first=self.reference_precision)
 
         send_disp = moe_in.view(num_tokens, self.ep_size, local_num_heads, head_dim).transpose(0, 1).contiguous()
-        recv_disp = torch.empty_like(send_disp)
-        work = dist.all_to_all_single(recv_disp, send_disp, group=self.ep_group, async_op=self.overlap_ep)
+        start_exchange = get_ep_exchange(self.ep_group_key)
+        receive = start_exchange(send_disp, self.ep_group, None)
+        if not self.overlap_ep:
+            recv_disp = receive()
         agnostic = mlp_w.shared_expert_fc2.apply(self._swiglu7(mlp_w.shared_expert_fc1.apply(h)))
         if self.overlap_ep:
-            work.wait()
+            recv_disp = receive()
 
         owned = recv_disp.reshape(self.ep_size * num_tokens, local_num_heads, head_dim)
         moe_out = self._local_experts(owned, moe, local_num_heads)
         send_undisp = moe_out.view(self.ep_size, num_tokens, local_num_heads, head_dim).contiguous()
-        recv_undisp = torch.empty_like(send_undisp)
-        work = dist.all_to_all_single(recv_undisp, send_undisp, group=self.ep_group, async_op=self.overlap_ep)
-        per_mod = mlp_w.modality_specific_shared_expert_fc2.apply(self._swiglu7(mlp_w.modality_specific_shared_expert_fc1.apply(h, modality_ids)), modality_ids)
+        receive = start_exchange(send_undisp, self.ep_group, None)
+        if not self.overlap_ep:
+            recv_undisp = receive()
+        per_mod = mlp_w.modality_specific_shared_expert_fc2.apply(
+            self._swiglu7(mlp_w.modality_specific_shared_expert_fc1.apply(h, modality_ids)),
+            modality_ids,
+        )
         if self.overlap_ep:
-            work.wait()
+            recv_undisp = receive()
         routed_full = recv_undisp.transpose(0, 1).contiguous().view(num_tokens, moe_hidden)
-        routed = mlp_w.merge_linear.apply(routed_full)
-        # The checkpoint-order path rounds both shared branches together in BF16.
-        return routed + (agnostic + per_mod) if self.stacked else routed + agnostic + per_mod
+        return combine_moe_outputs(mlp_w.merge_linear.apply(routed_full), agnostic, per_mod, shared_first=self.reference_precision)
 
     def _local_experts(self, owned, moe, local_num_heads):
         arch = self.arch
@@ -290,6 +298,7 @@ class _Magi2BaseTransformerInfer(BaseTransformerInfer):
             moe.w13_scale.tensor if moe.fp8 else None,
             moe.w2_scale.tensor if moe.fp8 else None,
             self.fp8_qmax,
+            self.reference_precision,
         )
 
     def infer(self, block_weights, pre_infer_out):

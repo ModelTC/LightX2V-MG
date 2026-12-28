@@ -661,6 +661,9 @@ def stream_magi2_units(
         with safe_open(path, framework="pt") as handle:
             return read_entries(handle, entries)
 
+    prepare = getattr(checkpoint_adapter, "prepare", None)
+    pack_host_block = getattr(checkpoint_adapter, "pack_host_block", None)
+
     def prepare_unit(raw, block_idx, unit_device):
         if mode == "preview":
             raw = _relayout_preview_experts(raw)
@@ -711,12 +714,14 @@ def stream_magi2_units(
         if unit_device.type == "cpu" and (not pin_cpu or pin_host_unit is not None):
             if pin_cpu:
                 pin_host_unit(unit_dict, pool)
+            elif pack_host_block is not None and block_idx is not None:
+                pack_host_block(unit_dict)
             return _UnpinnedCPUWeightMap(unit_dict)
         return unit_dict
 
     with ExitStack() as stack, ThreadPoolExecutor(max_workers=max_workers) as pool:
         # A platform may replace checkpoint leaves and optionally prefetch each unit.
-        prefetched = checkpoint_adapter.prepare(units, unit_names, ep_suffixes, stack) if checkpoint_adapter is not None else None
+        prefetched = prepare(units, unit_names, ep_suffixes, stack) if prepare is not None else None
         cpu_weights = device.type == "cpu" or resident_block_indices is not None
         if direct_io_workers and (prefetched is not None or (cpu_weights and not pin_cpu) or any(len(files) != 1 for files in units.values())):
             logger.warning("Skipping direct reads for platform prefetch, unpinned CPU weights or multi-shard units")

@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import gc
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from typing import Any
 
 import torch
@@ -174,10 +174,13 @@ class Magi2BaseModel(BaseTransformerModel):
             if self.config.get("dit_quantized", False):
                 raise ValueError("MAGI-2 contiguous block offload does not support dit_quantized")
 
-    def _device_ctx(self):
-        if self.device.type == AI_DEVICE:
-            return torch_device_module.device(self.device)
-        return nullcontext()
+    @contextmanager
+    def _device_slot_ctx(self):
+        # Reusable slots need version counters so copy_ invalidates cached gate
+        # and mHC conversions even when the caller loads under inference_mode.
+        device_ctx = torch_device_module.device(self.device) if self.device.type == AI_DEVICE else nullcontext()
+        with device_ctx, torch.inference_mode(False), torch.no_grad():
+            yield
 
     def _resolve_arch_config(self, model_path: str, config: dict):
         raise NotImplementedError
@@ -326,7 +329,7 @@ class Magi2BaseModel(BaseTransformerModel):
 
         # Load CUDA offload buffer templates BEFORE source blocks (CPU loading pops from weight_dict).
         if not self._dynamic_slots:
-            with self._device_ctx():
+            with self._device_slot_ctx():
                 if self.transformer_weights.offload_mm_block_cuda_buffers is not None:
                     self.transformer_weights.offload_mm_block_cuda_buffers.load(weight_dict)
                 if self.transformer_weights.offload_main_block_cuda_buffers is not None:
@@ -367,7 +370,7 @@ class Magi2BaseModel(BaseTransformerModel):
             if block_idx != template_idx:
                 raise RuntimeError(f"Expected first streamed offloaded {family} block to be template blocks.{template_idx}, got blocks.{block_idx}")
             family_layouts[family] = plan.layout
-            with self._device_ctx():
+            with self._device_slot_ctx():
                 for slot in device_slots:
                     slot_plan = BlockLoadPlan(slot, metadata, unit_dict.keys(), device_buffer=True, layout=plan.layout)
                     slot_plan.load(slot, unit_dict)
@@ -442,7 +445,7 @@ class Magi2BaseModel(BaseTransformerModel):
                     )
                 else:
                     if not self._dynamic_slots:
-                        with self._device_ctx():
+                        with self._device_slot_ctx():
                             if block_idx == mm_template and self.transformer_weights.offload_mm_block_cuda_buffers is not None:
                                 self.transformer_weights.offload_mm_block_cuda_buffers.load(unit_dict)
                             if block_idx == main_template and self.transformer_weights.offload_main_block_cuda_buffers is not None:
@@ -526,7 +529,8 @@ class Magi2BaseModel(BaseTransformerModel):
     def _run_with_residency(self, fn):
         if self.cpu_offload and self.offload_granularity == "block":
             if self._buffers_released:
-                self._set_block_buffers(release=False)
+                with self._device_slot_ctx():
+                    self._set_block_buffers(release=False)
             if self.adapters_on_device:
                 return fn()
             _move_weight_module_to_device(self.pre_weight, self.device, non_blocking=True)

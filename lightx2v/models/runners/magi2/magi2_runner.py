@@ -7,6 +7,7 @@ import base64
 import io
 import math
 import os
+import time
 from contextlib import nullcontext, suppress
 
 import torch
@@ -152,6 +153,7 @@ class Magi2Runner(Magi2BaseRunner):
             quant_scheme=self.config.get("text_encoder_quant_scheme"),
             pin_cpu_weights=pin_cpu_weights,
             direct_io_workers=self.config.get("magi2_direct_io_workers", 0),
+            text_cache_size=int(self.config.get("magi2_text_cache_size", 0)),
             host_group=self.host_group,
         )
 
@@ -170,6 +172,7 @@ class Magi2Runner(Magi2BaseRunner):
             device=self.device,
             param_dtype=self.param_dtype,
             cpu_offload=bool(self.config.get("vae_cpu_offload", True)),
+            pin_output=bool(self.config.get("magi2_pin_video_output", True)),
             use_compile=bool(self.config.get("use_compile", False)),
             compile_backend=str(self.config.get("compile_backend", "default")),
             compile_options=self.config.get("compile_options"),
@@ -294,10 +297,16 @@ class Magi2Runner(Magi2BaseRunner):
         groups = parse_groups(input_info.reference_groups)
         image_input = getattr(input_info, "image_path", "")
 
+        measure_dit = self.config.get("magi2_measure_dit", False)
+        if measure_dit:
+            encode_start = time.perf_counter()
+
         # 1-2. Encode prompt + multimodal references on rank 0 -> broadcast.
         with ProfilingContext4DebugL2("Run Encoders"):
             encode_text = self._encode_text if self._stages is None else self._stages.encode_text
             text_embeds = encode_text(prompt, groups, sparse_lengths)
+            if measure_dit:
+                text_end = time.perf_counter()
 
             with ProfilingContext4DebugL1(
                 "Run VAE Encoder",
@@ -355,6 +364,9 @@ class Magi2Runner(Magi2BaseRunner):
             seq.prepare_timesteps(self.scheduler)
 
         # 3. Euler denoising loop (no CFG, dual video/audio shifts, clean first-frame hold).
+        if measure_dit:
+            torch.get_device_module(self.device).synchronize()
+            dit_start = time.perf_counter()
         with ProfilingContext4DebugL2("Run DiT"):
             for step_idx in range(steps):
                 with ProfilingContext4DebugL1(
@@ -386,6 +398,10 @@ class Magi2Runner(Magi2BaseRunner):
 
                     with ProfilingContext4DebugL1("step_post"):
                         self.scheduler.step(step_idx, pred_v, pred_a)
+        if measure_dit:
+            torch.get_device_module(self.device).synchronize()
+            dit_end = time.perf_counter()
+            self.last_dit_seconds = dit_end - dit_start
         del seq, pred_v, pred_a
         clear_magi2_runtime_caches()
         if self._grouped_layout and self._is_video_decode_rank and self.config.get("magi2_block_resident_gb", 0):
@@ -415,17 +431,20 @@ class Magi2Runner(Magi2BaseRunner):
                     decoder = self.turbo_vae if video_decoder == "turbo" else self.video_vae
                     assert decoder is not None
                     parallel = bool(self.config.get("vae_decode_parallel", True))
+                    decode_kwargs = {"reference_precision": self.config.get("magi2_reference_precision", False)} if video_decoder == "turbo" else {}
                     if video_decoder == "turbo" and self.config.get("magi2_direct_video_output", False):
-                        frames_thwc = decoder.decode_to_uint8(video_grid_5d, parallel=parallel, owned_output=True, repeat_last_frame=bool(tail_frames(fps)))
+                        frames_thwc = decoder.decode_to_uint8(video_grid_5d, parallel=parallel, owned_output=True, repeat_last_frame=bool(tail_frames(fps)), **decode_kwargs)
                     else:
-                        frames_thwc = decoder.decode_to_uint8(video_grid_5d, parallel=parallel)
+                        frames_thwc = decoder.decode_to_uint8(video_grid_5d, parallel=parallel, **decode_kwargs)
                         if frames_thwc is not None:
                             if tail_frames(fps):
                                 frames_thwc = torch.cat([frames_thwc, frames_thwc[-1:]], dim=0)
                             elif input_info.return_result_tensor and video_decoder == "turbo":
-                                # The decoder reuses its pinned output buffer on the next request.
+                                # The decoder reuses its output buffer on the next request.
                                 frames_thwc = frames_thwc.clone()
 
+            if measure_dit:
+                video_end = time.perf_counter()
             audio_waveform = None
             with ProfilingContext4DebugL1("Run Audio VAE Decoder"):
                 if self.is_main_process and audio_latents is not None and audio_latents.numel() > 0:
@@ -436,7 +455,20 @@ class Magi2Runner(Magi2BaseRunner):
                         packets = int(len(frames_thwc) * codec.sample_rate / fps / 1024)
                         audio_waveform = audio_waveform[:, : packets * 1024]
 
+        if measure_dit and self.is_main_process:
+            # The resident decoders return CPU tensors. Reuse the DiT fences for wall times.
+            self.last_stage_seconds = dict(
+                text_encoder=text_end - encode_start,
+                conditions_and_setup=dit_start - text_end,
+                dit=self.last_dit_seconds,
+                video_decode=video_end - dit_end,
+                audio_decode=time.perf_counter() - video_end,
+            )
         return frames_thwc, audio_waveform, fps
+
+    @select_runner_method
+    def _warmup_rounds(self) -> int:
+        return len(self._WARMUP_SHAPES)
 
     @select_runner_method
     def _warmup_shape(self, warmup_index: int):
@@ -465,7 +497,7 @@ class Magi2Runner(Magi2BaseRunner):
     def run_warmup(self) -> None:
         configured_task = self.config.get("task")
         warmup_task = configured_task if configured_task in ("t2av", "i2av") else "i2av"
-        rounds = len(self._WARMUP_SHAPES)
+        rounds = self._warmup_rounds()
         for warmup_index in range(rounds):
             info = self._prepare_warmup_inputs(warmup_index, warmup_task)
             logger.info(
