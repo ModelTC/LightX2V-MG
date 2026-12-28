@@ -35,6 +35,34 @@ def resolve_block_name(name, block_index, adapter_block_index=None, is_post_adap
         return re.sub(r"\.\d+", lambda m: f".{block_index}", name, count=1)
 
 
+def _layout_kind(tensor):
+    """Classify a tensor layout as contiguous (1) / 2-D transposed view (2) / other (None)."""
+    if tensor.is_contiguous():
+        return 1
+    if tensor.dim() == 2 and tensor.t().is_contiguous():
+        return 2
+    return None
+
+
+def _non_blocking_copy_(destination, source):
+    """Non-blocking copy with a 1-D storage fast path for transposed 2-D views.
+
+    Ascend NPU issues contiguous 1-D pinned H2D copies asynchronously (~45 GB/s)
+    while strided transposed-view copies run synchronously on the host (~2 GB/s).
+    Weight offload copies a transposed view into a transposed view of the same
+    shape, so copying their contiguous 1-D storage views is bit-identical.
+    """
+    if destination.shape == source.shape and destination.dtype == source.dtype:
+        dst_kind = _layout_kind(destination)
+        if dst_kind is not None and dst_kind == _layout_kind(source):
+            dst_flat = destination.reshape(-1) if dst_kind == 1 else destination.t().reshape(-1)
+            src_flat = source.reshape(-1) if dst_kind == 1 else source.t().reshape(-1)
+            if dst_flat.numel() == src_flat.numel():
+                dst_flat.copy_(src_flat, non_blocking=True)
+                return destination
+    return destination.copy_(source, non_blocking=True)
+
+
 def get_source_tensor(source_name, weight_dict, lazy_load, lazy_load_file, use_infer_dtype, scale_force_fp32, bias_force_fp32, *, dtype=None):
     """Get the source tensor from either weight dictionary or lazy loading safetensors file.
 
@@ -78,7 +106,11 @@ def create_pin_tensor(tensor, transpose=False, dtype=None):
 
     Args:
         tensor: Source tensor to be converted to pinned memory
-        transpose: Whether to transpose the tensor after creating pinned memory (optional)
+        transpose: Whether to store the transposed tensor (optional).  The
+            transpose is materialized into a contiguous pinned buffer: a
+            transposed view of a pinned buffer makes every offload H2D copy a
+            strided (blocking, ~2 GB/s) transfer while a contiguous pinned
+            buffer is issued asynchronously (~45 GB/s).
         dtype: Target data type of the pinned tensor (optional, defaults to source tensor's dtype)
 
     Returns:
@@ -86,14 +118,18 @@ def create_pin_tensor(tensor, transpose=False, dtype=None):
         Falls back to regular CPU tensor if pinned memory allocation fails.
     """
     dtype = dtype or tensor.dtype
-    try:
-        pin_tensor = torch.empty(tensor.shape, pin_memory=True, dtype=dtype)
-    except Exception as e:
-        logger.warning(f"Failed to allocate pinned memory (shape={tensor.shape}, dtype={dtype}): {e}. Falling back to regular CPU memory.")
-        pin_tensor = torch.empty(tensor.shape, dtype=dtype)
-    pin_tensor = pin_tensor.copy_(tensor)
     if transpose:
-        pin_tensor = pin_tensor.t()
+        if tensor.dim() != 2:
+            raise ValueError(f"create_pin_tensor(transpose=True) requires a 2-D tensor, got shape {tuple(tensor.shape)}")
+        shape = (tensor.shape[1], tensor.shape[0])
+    else:
+        shape = tensor.shape
+    try:
+        pin_tensor = torch.empty(shape, pin_memory=True, dtype=dtype)
+    except Exception as e:
+        logger.warning(f"Failed to allocate pinned memory (shape={shape}, dtype={dtype}): {e}. Falling back to regular CPU memory.")
+        pin_tensor = torch.empty(shape, dtype=dtype)
+    pin_tensor.copy_(tensor.t() if transpose else tensor)
     del tensor
     return pin_tensor
 
@@ -372,7 +408,7 @@ def load_state_dict(cls, base_attrs, lora_attrs, destination, block_index, adapt
         cuda_buffer_attr = f"{attr_name}_cuda_buffer"
         if actual_name in destination:
             if hasattr(cls, cuda_buffer_attr):
-                setattr(cls, attr_name, getattr(cls, cuda_buffer_attr).copy_(destination[actual_name], non_blocking=True))
+                setattr(cls, attr_name, _non_blocking_copy_(getattr(cls, cuda_buffer_attr), destination[actual_name]))
         else:
             setattr(cls, attr_name, None)
     # Lora
