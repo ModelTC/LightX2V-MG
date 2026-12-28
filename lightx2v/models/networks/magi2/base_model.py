@@ -403,6 +403,8 @@ class Magi2BaseModel(BaseTransformerModel):
             pin_cpu=self.pin_cpu_weights,
             pin_expert_down_blocks=self.config.get("pin_expert_down_blocks", 0),
             max_workers=int(self.config.get("load_workers", 8)),
+            direct_io_workers=self.config.get("magi2_direct_io_workers", 0),
+            sp_group=self.sp_group,
             stacked=self.stacked,
             linear_group=self.linear_group,
         ):

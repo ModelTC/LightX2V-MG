@@ -19,7 +19,9 @@ import torch.distributed as dist
 from loguru import logger
 from safetensors import safe_open
 
+from lightx2v.common.offload.checkpoint_metadata import read_safetensors_header
 from lightx2v.common.offload.resident import uniform_resident_indices
+from lightx2v.common.offload.safetensors_prefetch import staged_files
 from lightx2v.common.offload.shared_weight_map import SharedWeightViewMap
 from lightx2v.models.networks.magi2.arch_config import (
     Magi2ArchConfig,
@@ -152,10 +154,14 @@ def checkpoint_shapes(checkpoint_dir: str) -> dict[str, tuple[int, ...]]:
     for name, path in read_weight_map(checkpoint_dir).items():
         by_file[path].append(name)
     shapes: dict[str, tuple[int, ...]] = {}
-    for path, names in by_file.items():
-        with safe_open(path, framework="pt") as handle:
-            for name in names:
-                shapes[name] = tuple(handle.get_slice(name).get_shape())
+
+    def read_shapes(path):
+        header = read_safetensors_header(path)
+        return {name: tuple(header[name]["shape"]) for name in by_file[path]}
+
+    with ThreadPoolExecutor(max_workers=min(4, len(by_file) or 1)) as pool:
+        for chunk in pool.map(read_shapes, by_file):
+            shapes.update(chunk)
     return shapes
 
 
@@ -585,6 +591,8 @@ def stream_magi2_units(
     pin_cpu: bool = True,
     pin_expert_down_blocks: int = 0,
     max_workers: int = 8,
+    direct_io_workers: int = 0,
+    sp_group: dist.ProcessGroup | None = None,
     stacked: bool = False,
     linear_group: dist.ProcessGroup | None = None,
 ) -> Iterator[tuple[str, dict[str, torch.Tensor] | _UnpinnedCPUWeightMap]]:
@@ -631,22 +639,77 @@ def stream_magi2_units(
     total_units = len(unit_names)
     t_start = time.perf_counter()
 
-    def read_shard(item: tuple[str, list[tuple[str, str]]]) -> dict[str, torch.Tensor]:
-        path, entries = item
-        out: dict[str, torch.Tensor] = {}
-        with safe_open(path, framework="pt") as handle:
-            for source_name, target_name in entries:
-                row_range = shard.row_range if (ep_suffixes and target_name.removesuffix("_scale").endswith(ep_suffixes)) else None
-                if linear_group is not None and not is_fp32_fn(target_name) and not target_name.endswith(ep_suffixes):
-                    rows, _ = handle.get_slice(source_name).get_shape()
-                    if rows % size:
-                        raise ValueError(f"Cannot shard {source_name} across {size} ranks")
-                    count = rows // size
-                    row_range = (rank * count, (rank + 1) * count)
-                out[target_name] = _read_rows(handle, source_name, row_range=row_range)
+    def read_entries(handle, entries):
+        out = {}
+        for source_name, target_name in entries:
+            row_range = shard.row_range if (ep_suffixes and target_name.removesuffix("_scale").endswith(ep_suffixes)) else None
+            if linear_group is not None and not is_fp32_fn(target_name) and not target_name.endswith(ep_suffixes):
+                rows, _ = handle.get_slice(source_name).get_shape()
+                if rows % size:
+                    raise ValueError(f"Cannot shard {source_name} across {size} ranks")
+                count = rows // size
+                row_range = (rank * count, (rank + 1) * count)
+            out[target_name] = _read_rows(handle, source_name, row_range=row_range)
         return out
 
-    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+    def read_shard(item):
+        path, entries = item
+        with safe_open(path, framework="pt") as handle:
+            return read_entries(handle, entries)
+
+    def prepare_unit(raw, block_idx, unit_device):
+        if mode == "preview":
+            raw = _relayout_preview_experts(raw)
+
+        unit_dict: dict[str, torch.Tensor] = {}
+        for name in list(raw.keys()):
+            tensor = raw.pop(name)
+            dtype = torch.float32 if is_fp32_fn(name) else param_dtype
+
+            if stacked:
+                if tensor.dtype != dtype:
+                    raise ValueError(f"{name}: expected {dtype}, got {tensor.dtype}")
+                if name.endswith(".attention.attn.sinks") and tensor.ndim == 1:
+                    tensor = tensor.unsqueeze(0)
+            elif mode == "official":
+                # Quantization scales follow the same EP slice, modality split and SwiGLU permutation as their weights.
+                weight_key = name.removesuffix("_scale")
+                if weight_key != name:
+                    dtype = tensor.dtype if tensor.dtype == torch.float8_e4m3fn else torch.float32
+                elif tensor.dtype in (torch.float8_e4m3fn, torch.uint8):
+                    if f"{name}_scale" not in raw and f"{name}_scale" not in unit_dict:
+                        raise ValueError(f"Missing quantization scales for {name}")
+                    dtype = tensor.dtype
+                if name.endswith(".attention.attn.sinks") and tensor.ndim == 1:
+                    tensor = tensor.unsqueeze(0)
+                elif weight_key.endswith(".mlp.up_gate_proj.weight"):
+                    m_cnt = num_modality if (block_idx is not None and block_idx in mm_set) else 1
+                    tensor = _interleave_grouped_gate_up(tensor, num_modality=m_cnt)
+                elif weight_key.endswith(".mlp.shared_expert_fc1.weight"):
+                    tensor = _interleave_grouped_gate_up(tensor, num_modality=1)
+                elif weight_key.endswith(".mlp.modality_specific_shared_expert_fc1.weight"):
+                    tensor = _interleave_grouped_gate_up(tensor, num_modality=num_modality)
+                elif weight_key.endswith(".moe_mlp.experts.w13_weight"):
+                    tensor = _interleave_expert_gate_up(tensor)
+                elif block_idx in pinned_down and name.endswith(".moe_mlp.experts.w2") and unit_device.type == "cpu":
+                    tensor = tensor.pin_memory()
+            else:
+                if is_preview_rms_norm_key(name):
+                    tensor = tensor.to(dtype=dtype) + 1.0
+
+            unit_dict[name] = tensor.to(device=unit_device, dtype=dtype)
+
+        if unit_device.type == "cpu" and not pin_cpu:
+            return _UnpinnedCPUWeightMap(unit_dict)
+        return unit_dict
+
+    # Multi-shard units and file-backed CPU weights can retain more than two mappings.
+    cpu_weights = device.type == "cpu" or resident_block_indices is not None
+    if direct_io_workers and ((cpu_weights and not pin_cpu) or any(len(files) != 1 for files in units.values())):
+        logger.warning("Using safetensors mmap for unpinned CPU weights or multi-shard units")
+        direct_io_workers = 0
+    paths = (path for name in unit_names for path in units[name])
+    with staged_files(paths, readers=direct_io_workers, group=sp_group) as open_shard, ThreadPoolExecutor(max_workers=max_workers) as pool:
         for unit_idx, uname in enumerate(unit_names, start=1):
             unit_by_shard = units[uname]
             block_idx: int | None = int(uname.split(".", 1)[1]) if uname.startswith("blocks.") else None
@@ -656,59 +719,17 @@ def stream_magi2_units(
             else:
                 unit_device = device
 
-            raw: dict[str, torch.Tensor] = {}
             if len(unit_by_shard) == 1:
-                raw.update(read_shard(next(iter(unit_by_shard.items()))))
+                path, entries = next(iter(unit_by_shard.items()))
+                # Keep the file open until the consumer has copied or encoded every view.
+                with open_shard(path, framework="pt") as handle:
+                    yield uname, prepare_unit(read_entries(handle, entries), block_idx, unit_device)
             else:
+                raw = {}
                 for shard_state in pool.map(read_shard, unit_by_shard.items()):
                     raw.update(shard_state)
-
-            if mode == "preview":
-                raw = _relayout_preview_experts(raw)
-
-            unit_dict: dict[str, torch.Tensor] = {}
-            for name in list(raw.keys()):
-                tensor = raw.pop(name)
-                dtype = torch.float32 if is_fp32_fn(name) else param_dtype
-
-                if stacked:
-                    if tensor.dtype != dtype:
-                        raise ValueError(f"{name}: expected {dtype}, got {tensor.dtype}")
-                    if name.endswith(".attention.attn.sinks") and tensor.ndim == 1:
-                        tensor = tensor.unsqueeze(0)
-                elif mode == "official":
-                    # Quantization scales follow the same EP slice, modality split and SwiGLU permutation as their weights.
-                    weight_key = name.removesuffix("_scale")
-                    if weight_key != name:
-                        dtype = tensor.dtype if tensor.dtype == torch.float8_e4m3fn else torch.float32
-                    elif tensor.dtype in (torch.float8_e4m3fn, torch.uint8):
-                        if f"{name}_scale" not in raw and f"{name}_scale" not in unit_dict:
-                            raise ValueError(f"Missing quantization scales for {name}")
-                        dtype = tensor.dtype
-                    if name.endswith(".attention.attn.sinks") and tensor.ndim == 1:
-                        tensor = tensor.unsqueeze(0)
-                    elif weight_key.endswith(".mlp.up_gate_proj.weight"):
-                        m_cnt = num_modality if (block_idx is not None and block_idx in mm_set) else 1
-                        tensor = _interleave_grouped_gate_up(tensor, num_modality=m_cnt)
-                    elif weight_key.endswith(".mlp.shared_expert_fc1.weight"):
-                        tensor = _interleave_grouped_gate_up(tensor, num_modality=1)
-                    elif weight_key.endswith(".mlp.modality_specific_shared_expert_fc1.weight"):
-                        tensor = _interleave_grouped_gate_up(tensor, num_modality=num_modality)
-                    elif weight_key.endswith(".moe_mlp.experts.w13_weight"):
-                        tensor = _interleave_expert_gate_up(tensor)
-                    elif block_idx in pinned_down and name.endswith(".moe_mlp.experts.w2") and unit_device.type == "cpu":
-                        tensor = tensor.pin_memory()
-                else:
-                    if is_preview_rms_norm_key(name):
-                        tensor = tensor.to(dtype=dtype) + 1.0
-
-                unit_dict[name] = tensor.to(device=unit_device, dtype=dtype)
-            del raw
-
-            if unit_device.type == "cpu" and not pin_cpu:
-                yield uname, _UnpinnedCPUWeightMap(unit_dict)
-            else:
-                yield uname, unit_dict
+                    del shard_state
+                yield uname, prepare_unit(raw, block_idx, unit_device)
 
             if is_rank0 and (unit_idx % 10 == 0 or unit_idx == total_units):
                 logger.info(f"[magi2] loaded {unit_idx}/{total_units} units ({uname}) from {checkpoint_dir} in {time.perf_counter() - t_start:.1f}s")

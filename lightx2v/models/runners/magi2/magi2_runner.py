@@ -127,6 +127,7 @@ class Magi2Runner(Magi2BaseRunner):
             param_dtype=self.param_dtype,
             cpu_offload=bool(self.config.get("text_encoder_cpu_offload", True)),
             quant_scheme=self.config.get("text_encoder_quant_scheme"),
+            direct_io_workers=self.config.get("magi2_direct_io_workers", 0),
             pin_cpu_weights=self.config.get("pin_cpu_memory", False) if self._grouped_layout else self.config.get("pin_cpu_weights", True),
         )
 
