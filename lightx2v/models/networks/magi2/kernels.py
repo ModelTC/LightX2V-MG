@@ -14,6 +14,7 @@ import triton.language as tl
 from loguru import logger
 from torch.utils.weak import WeakTensorKeyDictionary
 
+from lightx2v.models.networks.magi2._stage_timer import stage_timer
 from lightx2v.utils.parallel import is_main_process
 from lightx2v_platform.ops.mm import w8a8
 
@@ -2171,15 +2172,18 @@ def _ulysses_packed_qkv_a2a(
     total_local_heads = local_q + 2 * local_kv
 
     send_buf = q.new_empty((sp_size, seq_local, total_local_heads, head_dim))
-    send_buf[:, :, :local_q, :].copy_(q.view(seq_local, sp_size, local_q, head_dim).permute(1, 0, 2, 3))
-    send_buf[:, :, local_q : local_q + local_kv, :].copy_(k.view(seq_local, sp_size, local_kv, head_dim).permute(1, 0, 2, 3))
-    send_buf[:, :, local_q + local_kv :, :].copy_(v.view(seq_local, sp_size, local_kv, head_dim).permute(1, 0, 2, 3))
+    with stage_timer("prep_pack"):
+        send_buf[:, :, :local_q, :].copy_(q.view(seq_local, sp_size, local_q, head_dim).permute(1, 0, 2, 3))
+        send_buf[:, :, local_q : local_q + local_kv, :].copy_(k.view(seq_local, sp_size, local_kv, head_dim).permute(1, 0, 2, 3))
+        send_buf[:, :, local_q + local_kv :, :].copy_(v.view(seq_local, sp_size, local_kv, head_dim).permute(1, 0, 2, 3))
 
-    recv_buf = _sp_exchange(send_buf, sp_group, quant_scheme)
+    with stage_timer("prep_ex"):
+        recv_buf = _sp_exchange(send_buf, sp_group, quant_scheme)
     del send_buf
 
     flat = recv_buf.view(sp_size * seq_local, total_local_heads, head_dim)
-    return flat[:, :local_q, :].contiguous(), flat[:, local_q : local_q + local_kv, :].contiguous(), flat[:, local_q + local_kv :, :].contiguous()
+    with stage_timer("prep_unpack"):
+        return flat[:, :local_q, :].contiguous(), flat[:, local_q : local_q + local_kv, :].contiguous(), flat[:, local_q + local_kv :, :].contiguous()
 
 
 def _ulysses_out_a2a(out: torch.Tensor, sp_group: dist.ProcessGroup, quant_scheme: str | None = None) -> torch.Tensor:
@@ -2187,9 +2191,12 @@ def _ulysses_out_a2a(out: torch.Tensor, sp_group: dist.ProcessGroup, quant_schem
     sp_size = dist.get_world_size(sp_group)
     seq_full, local_h, head_dim = out.shape
     seq_local = seq_full // sp_size
-    send_buf = out.view(sp_size, seq_local, local_h, head_dim).contiguous()
-    recv_buf = _sp_exchange(send_buf, sp_group, quant_scheme)
-    return recv_buf.permute(1, 0, 2, 3).contiguous().view(seq_local, sp_size * local_h, head_dim)
+    with stage_timer("out_pack"):
+        send_buf = out.view(sp_size, seq_local, local_h, head_dim).contiguous()
+    with stage_timer("out_ex"):
+        recv_buf = _sp_exchange(send_buf, sp_group, quant_scheme)
+    with stage_timer("out_unpack"):
+        return recv_buf.permute(1, 0, 2, 3).contiguous().view(seq_local, sp_size * local_h, head_dim)
 
 
 @triton.jit
@@ -2424,9 +2431,11 @@ def _fused_qknorm_rope_sp_prep(
     seq_local = qkv.shape[0]
     rot_d = rope.shape[-1]
     if not qkv.is_cuda or head_dim != 128 or rot_d % 2 != 0 or rot_d // 2 > 64 or head_dim - rot_d < 0 or head_dim - rot_d > 64:
-        q, k, v = _qknorm_rope_pack_torch_fallback(qkv, q_norm_w, k_norm_w, rope, modality_ids, num_modality, num_q, num_kv, head_dim, eps, qkv.dtype)
+        with stage_timer("prep_norm"):
+            q, k, v = _qknorm_rope_pack_torch_fallback(qkv, q_norm_w, k_norm_w, rope, modality_ids, num_modality, num_q, num_kv, head_dim, eps, qkv.dtype)
         if sp_size > 1 and sp_group is not None:
-            return _ulysses_packed_qkv_a2a(q, k, v, sp_group, quant_scheme)
+            with stage_timer("prep_a2a"):
+                return _ulysses_packed_qkv_a2a(q, k, v, sp_group, quant_scheme)
         return q, k, v
 
     if qkv.stride(1) != 1:
@@ -2473,8 +2482,10 @@ def _fused_sp_out_gate(
     seq_local = seq_full // sp_size
     if not out.is_cuda or head_dim != 128:
         if sp_size > 1 and sp_group is not None:
-            out = _ulysses_out_a2a(out, sp_group, quant_scheme)
-        return (out.float() * torch.sigmoid(gate.float()).unsqueeze(-1)).to(out.dtype).reshape(seq_local, sp_size * local_h * head_dim)
+            with stage_timer("gate_a2a"):
+                out = _ulysses_out_a2a(out, sp_group, quant_scheme)
+        with stage_timer("gate_mul"):
+            return (out.float() * torch.sigmoid(gate.float()).unsqueeze(-1)).to(out.dtype).reshape(seq_local, sp_size * local_h * head_dim)
 
     if gate.stride(1) != 1:
         gate = gate.contiguous()
@@ -3061,37 +3072,41 @@ def magi2_sink_attn_qkv_op(
         if peers == num_kv and peers > 1 and num_q % (peers * sp_head_chunk) == 0 and head_dim == 128 and qkv.is_cuda and 64 <= rope.size(-1) <= 128 and rope.size(-1) % 2 == 0:
             send = _pack_sp_heads(qkv.contiguous(), q_norm_w, k_norm_w, rope, modality_ids, num_modality, num_q, num_kv, head_dim, eps, peers)
             return _pipelined_sp_attention(send, gate, sinks_arg, used_tokens, softmax_scale, sp_group, seq_p_quant_scheme, sp_head_chunk, scale_candidates)
-    q, k, v = _fused_qknorm_rope_sp_prep(qkv, q_norm_w, k_norm_w, rope, modality_ids, num_modality, num_q, num_kv, head_dim, eps, sp_group, seq_p_quant_scheme)
-    if attn_type == "flash_attn3":
-        out = _run_fa_with_sinks(q, k, v, sinks_arg, used_tokens, softmax_scale)
-    elif attn_type in ("sage_attn2", "sage_attn2_triton"):
-        out = _run_sage_with_sinks(q, k, v, sinks_arg, used_tokens, softmax_scale, sp_group, use_triton=attn_type == "sage_attn2_triton", load_balance=sage2_load_balance)
-    elif attn_type == "sage_attn2_sparse":
-        _ensure_triton_allocator(q.device)
-        out = get_magi2_sage_attn2_sparse()(q, k, v, sinks_arg, used_tokens, softmax_scale, sparsity=sage2_sparsity, protected=sparse_blocks)
-    elif attn_type == "flashinfer_nvfp4":
-        from lightx2v.common.ops.attn.flashinfer_nvfp4 import flashinfer_nvfp4_with_sinks
+    with stage_timer("attn_prep"):
+        q, k, v = _fused_qknorm_rope_sp_prep(qkv, q_norm_w, k_norm_w, rope, modality_ids, num_modality, num_q, num_kv, head_dim, eps, sp_group, seq_p_quant_scheme)
+    with stage_timer("attn_kernel"):
+        if attn_type == "flash_attn3":
+            out = _run_fa_with_sinks(q, k, v, sinks_arg, used_tokens, softmax_scale)
+        elif attn_type in ("sage_attn2", "sage_attn2_triton"):
+            out = _run_sage_with_sinks(q, k, v, sinks_arg, used_tokens, softmax_scale, sp_group, use_triton=attn_type == "sage_attn2_triton", load_balance=sage2_load_balance)
+        elif attn_type == "sage_attn2_sparse":
+            _ensure_triton_allocator(q.device)
+            out = get_magi2_sage_attn2_sparse()(q, k, v, sinks_arg, used_tokens, softmax_scale, sparsity=sage2_sparsity, protected=sparse_blocks)
+        elif attn_type == "flashinfer_nvfp4":
+            from lightx2v.common.ops.attn.flashinfer_nvfp4 import flashinfer_nvfp4_with_sinks
 
-        out = flashinfer_nvfp4_with_sinks(q, k, v, sinks_arg, used_tokens, softmax_scale, candidates=scale_candidates)
-    elif attn_type in ("rainfusion", "rainfusion_attn", "mindie_rainfusion", "rf_v3"):
-        out = _run_rainfusion_with_sinks(
-            q,
-            k,
-            v,
-            sinks_arg,
-            used_tokens,
-            softmax_scale,
-            sparsity=rf_sparsity,
-            precision=rf_precision,
-            inner_precise=rf_inner_precise,
-            block_size=rf_block_size,
-            video_grid=(video_grid_t, video_grid_h, video_grid_w),
-            protect_first_frame=rf_protect_first_frame,
-        )
-    else:
-        raise ValueError(f"Unsupported MAGI-2 attn_type: {attn_type!r}")
+            out = flashinfer_nvfp4_with_sinks(q, k, v, sinks_arg, used_tokens, softmax_scale, candidates=scale_candidates)
+        elif attn_type in ("rainfusion", "rainfusion_attn", "mindie_rainfusion", "rf_v3"):
+            out = _run_rainfusion_with_sinks(
+                q,
+                k,
+                v,
+                sinks_arg,
+                used_tokens,
+                softmax_scale,
+                sparsity=rf_sparsity,
+                precision=rf_precision,
+                inner_precise=rf_inner_precise,
+                block_size=rf_block_size,
+                video_grid=(video_grid_t, video_grid_h, video_grid_w),
+                protect_first_frame=rf_protect_first_frame,
+            )
+        else:
+            raise ValueError(f"Unsupported MAGI-2 attn_type: {attn_type!r}")
     del q, k, v
-    return _fused_sp_out_gate(out, gate, sp_group, seq_p_quant_scheme)
+    with stage_timer("attn_gate"):
+        out_gate = _fused_sp_out_gate(out, gate, sp_group, seq_p_quant_scheme)
+    return out_gate
 
 
 @magi2_sink_attn_qkv_op.register_fake

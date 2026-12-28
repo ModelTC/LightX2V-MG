@@ -121,8 +121,46 @@ _MINDIESD = None
 # returned by ``prepare_mhmoe_weights`` (built once, reused on every step).
 _WEIGHTS_CACHE: dict[tuple, object] = {}
 _MAX_WEIGHTS_CACHE_ENTRIES = 128
+# Per-step HEAD-parallel exchange token counts (``token_state={"split_sizes": ...}``).
+# One all-gather per DiT step replaces MindIE-SD's per-layer all-gather +
+# ``.item()`` host synchronization in ``_resolve_split_sizes``.
+_TOKEN_STATE: dict = {"split_sizes": None, "local_tokens": -1}
+_FUSED_MHMoe_TOKEN_STATE_PARAM: bool | None = None
 _ACTIVE_LOGGED = False
 _PARAMS_LOG_STATE = {"prepare": False, "forward": False, "layers": set()}
+
+
+def begin_mhmoe_step() -> None:
+    """Drop cached exchange token counts at the start of one DiT step."""
+    _TOKEN_STATE["split_sizes"] = None
+    _TOKEN_STATE["local_tokens"] = -1
+
+
+def _resolve_token_state(hidden_states: torch.Tensor, weights: object, tokens: int, mindiesd) -> dict | None:
+    """Return MindIE-SD's HEAD-parallel ``token_state`` hint for this step (or None)."""
+    parallel_config = getattr(weights, "parallel_config", None)
+    if parallel_config is None or int(getattr(parallel_config, "head_parallel_size", 1)) <= 1:
+        return None
+    cached = _TOKEN_STATE["split_sizes"]
+    if cached is not None and _TOKEN_STATE["local_tokens"] == tokens:
+        return {"split_sizes": cached}
+    import torch.distributed as dist
+
+    if not dist.is_available() or not dist.is_initialized():
+        return None
+    from mindiesd.layers.mhmoe.parallel import resolve_topology
+
+    topology = resolve_topology(weights.config, parallel_config)
+    group = topology.exchange_group
+    if group is None:
+        return None
+    local_count = torch.tensor([int(tokens)], dtype=torch.int64, device=hidden_states.device)
+    counts = [torch.empty_like(local_count) for _ in range(int(topology.head_parallel_size))]
+    dist.all_gather(counts, local_count, group=group)
+    split_sizes = tuple(int(count.item()) for count in counts)
+    _TOKEN_STATE["split_sizes"] = split_sizes
+    _TOKEN_STATE["local_tokens"] = int(tokens)
+    return {"split_sizes": split_sizes}
 
 
 def _tensor_desc(name: str, tensor: object, *, indent: str = "  ") -> str:
@@ -840,6 +878,14 @@ def fused_mhmoe_forward(
     if tokens <= 0:
         return torch.zeros((tokens, int(hidden_size)), dtype=hidden_states.dtype, device=device)
 
+    global _FUSED_MHMoe_TOKEN_STATE_PARAM
+    if _FUSED_MHMoe_TOKEN_STATE_PARAM is None:
+        try:
+            _FUSED_MHMoe_TOKEN_STATE_PARAM = "token_state" in inspect.signature(mindiesd.fused_mhmoe).parameters
+        except (TypeError, ValueError):
+            _FUSED_MHMoe_TOKEN_STATE_PARAM = False
+    token_state = _resolve_token_state(hidden_states, weights, tokens, mindiesd) if _FUSED_MHMoe_TOKEN_STATE_PARAM else None
+
     if ep_rank == 0:
         if not _PARAMS_LOG_STATE["forward"]:
             _PARAMS_LOG_STATE["forward"] = True
@@ -848,12 +894,12 @@ def fused_mhmoe_forward(
                     "[magi2][fused_mhmoe.params] ==== MindIE-SD fused_mhmoe forward call ====",
                     (
                         f"[magi2][fused_mhmoe.params] call: mindiesd.fused_mhmoe(hidden_states, weights, "
-                        f"modality_group_sizes={groups!r}, token_state=None) layer_idx={layer_idx} "
+                        f"modality_group_sizes={groups!r}, token_state={token_state!r}) layer_idx={layer_idx} "
                         f"moe_precision={moe_precision!r} ep_rank={ep_rank}/{ep_world_size}"
                     ),
                     _tensor_desc("hidden_states", hidden_states),
                     (f"  weights: {type(weights).__name__} id={id(weights)} quantized={weights.quantized} routed_packing={getattr(weights, 'routed_packing', None)}"),
-                    f"  modality_group_sizes={groups!r} token_state=None",
+                    f"  modality_group_sizes={groups!r} token_state={token_state!r}",
                 ]
             )
         if int(layer_idx) not in _PARAMS_LOG_STATE["layers"]:
@@ -868,7 +914,10 @@ def fused_mhmoe_forward(
                 ]
             )
 
-    out = mindiesd.fused_mhmoe(hidden_states, weights, modality_group_sizes=groups)
+    if token_state is not None:
+        out = mindiesd.fused_mhmoe(hidden_states, weights, modality_group_sizes=groups, token_state=token_state)
+    else:
+        out = mindiesd.fused_mhmoe(hidden_states, weights, modality_group_sizes=groups)
 
     global _ACTIVE_LOGGED
     if not _ACTIVE_LOGGED:

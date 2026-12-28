@@ -24,6 +24,9 @@ _events: list[tuple[str, object, object]] = []
 def _is_rank0() -> bool:
     global _rank0
     if _rank0 is None:
+        if os.environ.get("MAGI2_STAGE_TIMER_ALL", "0") == "1":
+            _rank0 = True
+            return _rank0
         try:
             import torch.distributed as dist
 
@@ -72,4 +75,5 @@ def flush_stage_timers(step_idx: int | None = None) -> None:
     ordered = sorted(totals)
     parts = [f"{k}={totals[k]:.3f}ms" for k in ordered]
     total = sum(totals.values())
-    logger.info("[StageTimer] Rank 0 - step={} calls={} total={:.3f}ms {}".format(step_idx, counts[ordered[0]], total, " ".join(parts)))
+    rank = os.environ.get("RANK", "0")
+    logger.info("[StageTimer] Rank {} - step={} calls={} total={:.3f}ms {}".format(rank, step_idx, counts[ordered[0]], total, " ".join(parts)))

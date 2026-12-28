@@ -46,6 +46,7 @@ from lightx2v.models.networks.magi2.mindie_fused_mhmoe import (
     MINDIE_FUSED_BF16_MOE_BACKEND,
     MINDIE_FUSED_W8A8_MOE_BACKEND,
     MINDIE_MOE_BACKENDS,
+    begin_mhmoe_step,
     fused_mhmoe_forward,
 )
 from lightx2v.models.networks.magi2.weights.common import (
@@ -575,7 +576,8 @@ class Magi2TransformerInfer(_Magi2BaseTransformerInfer):
                 block.num_modality,
                 block.attention.num_modality,
             )
-        attn_out = self._infer_attention(block.attention, attn_in, rope, modality_ids, used_tokens, video_grid, sparse_blocks)
+        with stage_timer("attn_block"):
+            attn_out = self._infer_attention(block.attention, attn_in, rope, modality_ids, used_tokens, video_grid, sparse_blocks)
         with stage_timer("mhc_mix"):
             streams = self._mix(streams, attn_out, h_post, h_res)
         del attn_in, attn_out
@@ -606,6 +608,7 @@ class Magi2TransformerInfer(_Magi2BaseTransformerInfer):
 
     @torch.no_grad()
     def infer_without_offload(self, block_weights: Magi2TransformerWeights, pre_infer_out: Magi2PreInferOut) -> torch.Tensor:
+        begin_mhmoe_step()
         streams = pre_infer_out.streams
         step_args = self._block_args(pre_infer_out)
         for block_idx, block in enumerate(block_weights.blocks):

@@ -14,6 +14,7 @@ from lightx2v.models.networks.magi2.checkpoint_io import (
 )
 from lightx2v.models.networks.magi2.infer.offload.transformer_infer import Magi2OffloadTransformerInfer
 from lightx2v.models.networks.magi2.infer.post_infer import Magi2PostInfer
+from lightx2v.models.networks.magi2._stage_timer import stage_timer
 from lightx2v.models.networks.magi2.infer.pre_infer import Magi2PreInfer
 from lightx2v.models.networks.magi2.infer.transformer_infer import Magi2TransformerInfer
 from lightx2v.models.networks.magi2.magi2_packing import Magi2OfficialSequence
@@ -95,15 +96,18 @@ class Magi2Model(Magi2BaseModel):
         """Predict (video_velocity [V, 48] fp32, audio_velocity [A, 64] fp32) for one Euler step."""
 
         def run_once() -> tuple[torch.Tensor, torch.Tensor | None]:
-            pre_out = self.pre_infer.infer(
-                self.pre_weight,
-                seq=seq,
-                video_tokens=video_tokens,
-                video_t_per_frame=video_t_per_frame,
-                audio_tokens=audio_tokens,
-                audio_t=audio_t,
-            )
-            streams = self.transformer_infer.infer(self.transformer_weights, pre_out)
-            return self.post_infer.infer(self.post_weight, streams, seq=seq)
+            with stage_timer("pre_infer"):
+                pre_out = self.pre_infer.infer(
+                    self.pre_weight,
+                    seq=seq,
+                    video_tokens=video_tokens,
+                    video_t_per_frame=video_t_per_frame,
+                    audio_tokens=audio_tokens,
+                    audio_t=audio_t,
+                )
+            with stage_timer("xformer"):
+                streams = self.transformer_infer.infer(self.transformer_weights, pre_out)
+            with stage_timer("post_infer"):
+                return self.post_infer.infer(self.post_weight, streams, seq=seq)
 
         return self._run_with_residency(run_once)
