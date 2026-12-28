@@ -96,6 +96,7 @@ class Magi2Model(_ModelBase):
         video_t_per_frame: torch.Tensor,
         audio_tokens: torch.Tensor | None,
         audio_t: float,
+        step_idx: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Predict (video_velocity [V, 48] fp32, audio_velocity [A, 64] fp32) for one Euler step."""
 
@@ -107,6 +108,7 @@ class Magi2Model(_ModelBase):
                 video_t_per_frame=video_t_per_frame,
                 audio_tokens=audio_tokens,
                 audio_t=audio_t,
+                step_idx=step_idx,
             )
             streams = self.transformer_infer.infer(self.transformer_weights, pre_out)
             return self.post_infer.infer(self.post_weight, streams, seq=seq)

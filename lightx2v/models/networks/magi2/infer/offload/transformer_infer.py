@@ -96,6 +96,10 @@ class _Magi2TwoFamilyOffloadMixin:
             self.compute_stream.synchronize()
         if self.load_stream is not None:
             self.load_stream.synchronize()
+            if self.stacked and self.config.get("magi2_pack_experts"):
+                from lightx2v_platform.ops.utils.staging import clear_staging_buffers
+
+                clear_staging_buffers(self.load_stream)
         for _, mgr in self._family_managers:
             mgr.reset_slots()
 
@@ -118,6 +122,8 @@ class _Magi2TwoFamilyOffloadMixin:
             return state
 
         caller = torch_device_module.current_stream(self.load_stream.device)
+        if self.stacked:
+            self.compute_stream = caller
         self.load_stream.wait_stream(caller)
 
         def _prefetch(mgr: EventSlotWeightAsyncStreamManager, slot_idx: int, pos: int, indices: list[int]) -> None:
@@ -128,15 +134,14 @@ class _Magi2TwoFamilyOffloadMixin:
 
         assigned: dict[int, tuple[list[int], EventSlotWeightAsyncStreamManager, int]] = {}
         cursors: dict[int, int] = {}
-        for indices, mgr in self._family_managers:
-            count = min(2, len(indices))
-            for slot_idx in range(count):
-                b_idx = indices[slot_idx]
-                _prefetch(mgr, slot_idx, slot_idx, indices)
-                assigned[b_idx] = (indices, mgr, slot_idx)
-            cursors[id(mgr)] = count
-
         try:
+            for indices, mgr in self._family_managers:
+                count = min(2, len(indices))
+                for slot_idx in range(count):
+                    b_idx = indices[slot_idx]
+                    _prefetch(mgr, slot_idx, slot_idx, indices)
+                    assigned[b_idx] = (indices, mgr, slot_idx)
+                cursors[id(mgr)] = count
             for block_idx in range(len(blocks)):
                 if block_idx in resident:
                     state = self.run_block(block_idx, blocks[block_idx], state, *step_args)
@@ -154,9 +159,13 @@ class _Magi2TwoFamilyOffloadMixin:
                     cursors[id(mgr)] = next_pos + 1
                     _prefetch(mgr, slot_idx, next_pos, indices)
                     assigned[next_idx] = (indices, mgr, slot_idx)
-            return state
-        finally:
+        except BaseException:
             self.reset_offload_managers()
+            raise
+        # Device free events also protect slots across successive denoising steps.
+        if not self.stacked:
+            self.reset_offload_managers()
+        return state
 
 
 class Magi2OffloadTransformerInfer(_Magi2TwoFamilyOffloadMixin, Magi2TransformerInfer):

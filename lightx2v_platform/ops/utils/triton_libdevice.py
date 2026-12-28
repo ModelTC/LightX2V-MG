@@ -3,7 +3,9 @@
 
 try:
     from triton.language.extra.cuda import libdevice
-except ModuleNotFoundError:
+except ImportError as exc:
+    if exc.name != "triton.language.extra.cuda":
+        raise
     from triton.language.extra import libdevice
 
 __all__ = ["libdevice"]

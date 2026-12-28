@@ -13,10 +13,11 @@ from einops import rearrange
 from loguru import logger
 from safetensors.torch import load_file
 from torch import nn
-from torch.nn.utils import weight_norm
+from torch.nn.utils import remove_weight_norm, weight_norm
 
 from lightx2v.models.networks.magi2.vae_quant import restore_vae_weights
-from lightx2v_platform.base.global_var import AI_DEVICE
+from lightx2v.utils.registry_factory import ATTN_WEIGHT_REGISTER
+from lightx2v_platform.base.global_var import AI_DEVICE, PLATFORM
 
 try:
     from flash_attn import flash_attn_func as _flash_attn_func
@@ -184,6 +185,7 @@ class EarAttention(nn.Module):
     def __init__(self, dim: int, dim_heads: int) -> None:
         super().__init__()
         self.num_heads = dim // dim_heads
+        self.attn = ATTN_WEIGHT_REGISTER["mlu_flash_attn"]() if PLATFORM == "cambricon_mlu" else None
         self.to_qkv = nn.Linear(dim, dim * 3, bias=False)
         self.to_out = nn.Linear(dim, dim, bias=False)
 
@@ -195,7 +197,10 @@ class EarAttention(nn.Module):
         q = _apply_rotary_pos_emb(q.to(torch.float32), freqs).to(dtype)
         k = _apply_rotary_pos_emb(k.to(torch.float32), freqs).to(dtype)
 
-        if _flash_attn_func is not None and x.is_cuda:
+        if self.attn is not None and x.device.type == AI_DEVICE:
+            qf, kf, vf = (t.transpose(1, 2).half() for t in (q, k, v))
+            out = self.attn.apply(qf, kf, vf).reshape_as(x).to(x.dtype)
+        elif _flash_attn_func is not None and x.is_cuda:
             qf, kf, vf = (rearrange(t, "b h n d -> b n h d").to(torch.float16) for t in (q, k, v))
             out = _flash_attn_func(qf, kf, vf).to(dtype=x.dtype)
             out = rearrange(out, "b n h d -> b n (h d)")
@@ -310,6 +315,11 @@ class Magi2EarVAE:
         del state
 
         target_device = torch.device("cpu") if cpu_offload else device
+        if PLATFORM == "cambricon_mlu":
+            # Fold weight normalization on CPU before moving the convolutions to MLU.
+            for layer in self.vae.modules():
+                if isinstance(layer, (nn.Conv1d, nn.ConvTranspose1d)):
+                    remove_weight_norm(layer)
         self.vae.to(target_device).eval().requires_grad_(False)
 
         stats = load_file(stats_path)

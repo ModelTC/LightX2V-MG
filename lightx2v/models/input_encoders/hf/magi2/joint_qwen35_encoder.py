@@ -31,7 +31,7 @@ from lightx2v.common.offload.module_adapter import (
     NativeModuleBlockSource,
     temporary_device_weights,
 )
-from lightx2v.models.input_encoders.hf.q_linear import F16AccumQuantLinearFp8, QuantLinearFp8
+from lightx2v.common.offload.safetensors_prefetch import staged_files
 from lightx2v.models.networks.magi2.references import (
     FFMPEG,
     MAX_REFERENCE_SECONDS,
@@ -149,6 +149,8 @@ def _map_qwen_key(raw_key: str) -> str | None:
 
 
 def _install_fp8_linears(model: Qwen3_5Model, weight_map: dict[str, str], scheme: str) -> set[str]:
+    from lightx2v.models.input_encoders.hf.q_linear import F16AccumQuantLinearFp8, QuantLinearFp8
+
     scales = {_map_qwen_key(key) for key in weight_map if key.endswith(".weight_scale")}
     quantized = set()
     for name, module in list(model.named_modules()):
@@ -181,6 +183,7 @@ class Magi2JointQwen35Encoder:
         cpu_offload: bool = True,
         pin_cpu_weights: bool = True,
         load_workers: int = 4,
+        direct_io_workers: int = 0,
         quant_scheme: str | None = None,
         host_group: dist.ProcessGroup | None = None,
     ) -> None:
@@ -206,9 +209,9 @@ class Magi2JointQwen35Encoder:
             # Match MAGI-2's original prompt IDs even when AutoProcessor selects Qwen3_5Tokenizer.
             if not isinstance(self.processor.tokenizer, Qwen2Tokenizer):
                 self.processor.tokenizer = Qwen2Tokenizer.from_pretrained(checkpoint_dir, local_files_only=True)
-            self._load_rank0_model(load_workers=load_workers)
+            self._load_rank0_model(load_workers=load_workers, direct_io_workers=direct_io_workers)
 
-    def _load_rank0_model(self, *, load_workers: int) -> None:
+    def _load_rank0_model(self, *, load_workers: int, direct_io_workers: int) -> None:
         with open(os.path.join(self.checkpoint_dir, "config.json"), encoding="utf-8") as f:
             raw_cfg = json.load(f)
 
@@ -249,7 +252,7 @@ class Magi2JointQwen35Encoder:
         def read_shard(item: tuple[str, list[tuple[str, str]]]) -> dict[str, torch.Tensor]:
             path, entries = item
             out: dict[str, torch.Tensor] = {}
-            with safe_open(path, framework="pt") as handle:
+            with staged_files([path], readers=min(4, direct_io_workers)) as open_file, open_file(path, framework="pt") as handle:
                 for src, dst in entries:
                     out[dst] = handle.get_tensor(src)
             return out
@@ -376,6 +379,9 @@ class Magi2JointQwen35Encoder:
         else:
             ids_dev = ids_cpu.to(self.device)
             embeds = model.get_input_embeddings()(ids_dev)
+
+        if not has_visual and "mm_token_type_ids" not in inputs:
+            return embeds, torch.arange(ids_dev.size(1), device=ids_dev.device)[None]
 
         if has_visual:
             with temporary_device_weights(model.visual, device=self.device, enabled=self.cpu_offload):
