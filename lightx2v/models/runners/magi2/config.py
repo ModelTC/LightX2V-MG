@@ -100,6 +100,7 @@ def load_config(deployment_config: dict) -> dict:
     import torch.distributed as dist
 
     from lightx2v.models.networks.magi2.checkpoint_io import resolve_magi2_arch_config
+    from lightx2v_platform.ops.magi2 import configure
 
     model_path = deployment_config.get("model_path")
     if not model_path:
@@ -256,6 +257,7 @@ def load_config(deployment_config: dict) -> dict:
             config[scheme_key] = scheme
             config[f"{component}_quantized"] = True
 
+    configure(config)
     arch = resolve_magi2_arch_config(config["base_ckpt"], config)
 
     moe_backend = config.get("magi2_moe_backend", "native")
