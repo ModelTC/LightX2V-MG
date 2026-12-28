@@ -417,9 +417,12 @@ def strip_turbo_vae_state_dict_prefix(state_dict: dict[str, torch.Tensor]) -> di
     return {f"decoder.{key}": value for key, value in stripped.items()}
 
 
-def _to_thwc_uint8_gpu(pixels: torch.Tensor) -> torch.Tensor:
+def _to_thwc_uint8_gpu(pixels: torch.Tensor, *, truncate: bool = False) -> torch.Tensor:
     clip = pixels[0].float().clamp(-1.0, 1.0)
-    return ((clip + 1.0) * 127.5).round().to(torch.uint8).permute(1, 2, 3, 0).contiguous()
+    scaled = (clip + 1.0) * 127.5
+    if not truncate:
+        scaled.round_()
+    return scaled.to(torch.uint8).permute(1, 2, 3, 0).contiguous()
 
 
 class Magi2TurboVAE(nn.Module):
@@ -558,6 +561,7 @@ class Magi2TurboVAE(nn.Module):
         parallel: bool = True,
         owned_output: bool = False,
         repeat_last_frame: bool = False,
+        reference_precision: bool = False,
     ) -> torch.Tensor | None:
         """Decode to CPU uint8 THWC on rank 0. Use owned_output to retain frames across requests."""
         if repeat_last_frame and not owned_output:
@@ -573,7 +577,12 @@ class Magi2TurboVAE(nn.Module):
             restore_cpu = True
 
         try:
-            z = self._unnormalize(grid_5d.float()).to(device=param.device, dtype=param.dtype)
+            if reference_precision:
+                # SandAI casts the normalized latent before applying FP32 VAE statistics.
+                z = grid_5d.to(device=param.device, dtype=param.dtype)
+                z = (z.float() / self.latents_std.reciprocal() + self.latents_mean).to(param.dtype)
+            else:
+                z = self._unnormalize(grid_5d.float()).to(device=param.device, dtype=param.dtype)
             z, num_padding = self._pad_to_window_grid(z)
             specs = self._window_specs(z.shape[2])
 
@@ -584,14 +593,14 @@ class Magi2TurboVAE(nn.Module):
                 chunks = []
                 for start, stop, is_first, tl, tr in specs:
                     out = self._call_decoder(z[:, :, start:stop], is_first_chunk=is_first)
-                    chunks.append(_to_thwc_uint8_gpu(out[:, :, tl:tr]))
+                    chunks.append(_to_thwc_uint8_gpu(out[:, :, tl:tr], truncate=reference_precision))
             else:
                 local_chunks: dict[int, torch.Tensor] = {}
                 for win_idx, (start, stop, is_first, tl, tr) in enumerate(specs):
                     if win_idx % world_size != rank:
                         continue
                     out = self._call_decoder(z[:, :, start:stop], is_first_chunk=is_first)
-                    local_chunks[win_idx] = _to_thwc_uint8_gpu(out[:, :, tl:tr]).contiguous()
+                    local_chunks[win_idx] = _to_thwc_uint8_gpu(out[:, :, tl:tr], truncate=reference_precision).contiguous()
 
                 shape_ops: list[dist.P2POp] = []
                 shape_bufs: dict[int, torch.Tensor] = {}

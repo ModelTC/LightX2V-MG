@@ -366,10 +366,11 @@ class Magi2Runner(Magi2BaseRunner):
                     decoder = self.turbo_vae if video_decoder == "turbo" else self.video_vae
                     assert decoder is not None
                     parallel = bool(self.config.get("vae_decode_parallel", True))
+                    decode_kwargs = {"reference_precision": self.config.get("magi2_reference_precision", False)} if video_decoder == "turbo" else {}
                     if video_decoder == "turbo" and self.config.get("magi2_direct_video_output", False):
-                        frames_thwc = decoder.decode_to_uint8(video_grid_5d, parallel=parallel, owned_output=True, repeat_last_frame=bool(tail_frames(fps)))
+                        frames_thwc = decoder.decode_to_uint8(video_grid_5d, parallel=parallel, owned_output=True, repeat_last_frame=bool(tail_frames(fps)), **decode_kwargs)
                     else:
-                        frames_thwc = decoder.decode_to_uint8(video_grid_5d, parallel=parallel)
+                        frames_thwc = decoder.decode_to_uint8(video_grid_5d, parallel=parallel, **decode_kwargs)
                         if frames_thwc is not None:
                             if tail_frames(fps):
                                 frames_thwc = torch.cat([frames_thwc, frames_thwc[-1:]], dim=0)

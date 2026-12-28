@@ -38,6 +38,10 @@ MODEL_PATH=/path/to/MAGI-2-Dev OUTPUT=save_results/bw1000.mp4 \
 
 保留 DTK 镜像配套的 PyTorch、Triton 和 FlashAttention。测试环境使用 DTK 26.04、PyTorch 2.9.0、Triton 3.3.0、FlashAttention 2.6.1、Transformers 5.17.0 和 PyAV 16.1.0。图像加载模块还需要 `pillow-heif`。配置采用 SP8/EP8，10 个 DiT 块常驻显存，其余块从普通主机内存分批加载。测试节点配有 1 TiB 主机内存，请为文本编码器和权重加载预留空间。
 
+海光配置启用 `magi2_reference_precision=true`，按参考实现的顺序合并 BF16 共享专家与路由专家，并对齐 TurboVAE 输入和像素转换。时间坐标使用参考配置的 `audio_latent_fps=43.066`，H.264 编码使用 CRF 17。比较画质时，请固定权重、提示词、种子、时长、帧率、分辨率和解码器。MAGI-2-Dev 是开发权重，生成质量可能与发布版有差异。
+
+在 DTK 环境中执行 `PLATFORM=hygon_dcu python -m pytest -q lightx2v_platform/test/test_magi2_hygon*.py` 可运行数值回归测试，无需加载模型权重。
+
 原生解码器会按时间窗口向上取整。如需精确 5 秒，请将输出裁至 125 帧，每声道保留 220,500 个音频采样点。
 
 ```bash
@@ -47,7 +51,7 @@ ffmpeg -i save_results/bw1000.mp4 -map 0:v:0 -map 0:a:0 \
   -c:a aac -b:a 192k -movflags +faststart save_results/bw1000_5s.mp4
 ```
 
-一次 MAGI-2-Dev 实测中，16 步采样共 1,176.8 秒，其中第一步 302.2 秒。每 250 毫秒采集一次显存用量，单卡最高 58.76 GiB。主机内存和权重读取速度会影响耗时。
+一次 MAGI-2-Dev 实测中，16 步采样共 1,163.4 秒，其中第一步 338.4 秒。每 250 毫秒采集一次显存用量，单卡最高 59.59 GiB。主机内存和权重读取速度会影响耗时。
 
 ## 选择配置
 

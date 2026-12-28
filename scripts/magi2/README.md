@@ -38,6 +38,10 @@ MODEL_PATH=/path/to/MAGI-2-Dev OUTPUT=save_results/bw1000.mp4 \
 
 Use the DTK image's PyTorch, Triton and FlashAttention builds. The test environment used DTK 26.04, PyTorch 2.9.0, Triton 3.3.0, FlashAttention 2.6.1, Transformers 5.17.0 and PyAV 16.1.0. Install `pillow-heif` for the image loader. The preset uses SP8/EP8, keeps ten DiT blocks resident and streams the remaining blocks from pageable host memory. The test node had 1 TiB of RAM. Leave enough free memory for the text encoder and checkpoint loading.
 
+The BW1000 preset sets `magi2_reference_precision=true` to match the reference BF16 addition order for the shared and routed experts and the TurboVAE input and pixel conversions. It uses the reference temporal coordinate scale (`audio_latent_fps=43.066`) and H.264 CRF 17. For a quality comparison, keep the checkpoint, prompt, seed, duration, frame rate, resolution and decoder identical. MAGI-2-Dev is a development checkpoint whose output quality can differ from the release weights.
+
+Run `PLATFORM=hygon_dcu python -m pytest -q lightx2v_platform/test/test_magi2_hygon*.py` in the DTK environment to check the numerical regressions without loading model weights.
+
 The native decoder rounds up to the next temporal window. For an exact 5-second deliverable, trim the output to 125 frames and 220,500 audio samples per channel.
 
 ```bash
@@ -47,7 +51,7 @@ ffmpeg -i save_results/bw1000.mp4 -map 0:v:0 -map 0:a:0 \
   -c:a aac -b:a 192k -movflags +faststart save_results/bw1000_5s.mp4
 ```
 
-On one MAGI-2-Dev run, the 16 sampling steps took 1,176.8 s including 302.2 s for the first step. Peak device memory was 58.76 GiB on the busiest card, sampled every 250 ms. Host memory and checkpoint I/O affect these timings.
+On one MAGI-2-Dev run, the 16 sampling steps took 1,163.4 s including 338.4 s for the first step. Peak device memory was 59.59 GiB on the busiest card, sampled every 250 ms. Host memory and checkpoint I/O affect these timings.
 
 ## Presets
 

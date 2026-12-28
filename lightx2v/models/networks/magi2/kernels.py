@@ -318,18 +318,16 @@ def magi2_split_bf16x3(w: torch.Tensor) -> torch.Tensor:
 
 def get_gate_bf16x3(gate_fp32: torch.Tensor) -> torch.Tensor:
     """Return cached BF16x3 decomposition of an FP32 router gate parameter."""
-    try:
-        ver = gate_fp32._version
-    except RuntimeError:
-        ver = 0
-    key = (gate_fp32.data_ptr(), ver, tuple(gate_fp32.shape), gate_fp32.device)
-    # Offload overwrites slot weights. Capture the conversion itself on every replay.
-    capturing = torch.cuda.is_current_stream_capturing()
-    cached = _GATE_BF16X3_CACHE.get(gate_fp32)
-    if not capturing and cached is not None and cached[0] == key:
-        return cached[1]
+    # Inference tensors have no version counter. Offload slots reuse the
+    # same storage for different blocks, so pointer identity is insufficient.
+    cacheable = not gate_fp32.is_inference() and not torch.cuda.is_current_stream_capturing()
+    if cacheable:
+        key = (gate_fp32.data_ptr(), gate_fp32._version, tuple(gate_fp32.shape), gate_fp32.device)
+        cached = _GATE_BF16X3_CACHE.get(gate_fp32)
+        if cached is not None and cached[0] == key:
+            return cached[1]
     gate3 = magi2_split_bf16x3(gate_fp32)
-    if not capturing:
+    if cacheable:
         _GATE_BF16X3_CACHE[gate_fp32] = (key, gate3)
     return gate3
 
@@ -1074,6 +1072,7 @@ def _mh_moe_torch_fallback(
     score_func: str,
     num_heads: int,
     num_experts: int,
+    reference_precision: bool = False,
 ) -> torch.Tensor:
     num_tokens, _, head_dim = tokens.shape
     per_head = tokens.float().transpose(0, 1)
@@ -1081,7 +1080,8 @@ def _mh_moe_torch_fallback(
     logits = torch.bmm(per_head, gate_t)
     scores = F.softmax(logits, dim=-1) if score_func == "softmax" else logits.sigmoid()
     biased = scores + expert_bias.view(num_heads, 1, num_experts)
-    topk_ids = torch.topk(biased, k=top_k, dim=-1, sorted=False)[1]
+    hygon_bf16 = os.getenv("PLATFORM") == "hygon_dcu" and w13.dtype == w2.dtype == torch.bfloat16
+    topk_ids = torch.topk(biased, k=top_k, dim=-1, sorted=reference_precision)[1]
     topk_weights = scores.gather(-1, topk_ids)
     if route_norm and top_k > 1:
         topk_weights = F.normalize(topk_weights, p=1, dim=-1, eps=ROUTE_NORM_EPS)
@@ -1100,7 +1100,7 @@ def _mh_moe_torch_fallback(
         counts = torch.bincount(sorted_ids, minlength=num_experts).tolist()
         tok_idx = order // top_k
         gathered = h_tok.index_select(0, tok_idx).bfloat16()
-        if os.getenv("PLATFORM") == "hygon_dcu" and w13.dtype == w2.dtype == torch.bfloat16:
+        if hygon_bf16:
             from lightx2v_platform.ops.moe.hygon_dcu.magi2 import batched_experts
 
             y_sorted = batched_experts(gathered, sorted_ids, counts, w13_h, w2_h, _swiglu7_interleaved_torch)
@@ -1115,6 +1115,11 @@ def _mh_moe_torch_fallback(
                 act = _swiglu7_interleaved_torch(gu)
                 res_chunks.append(F.linear(act, w2_h[e_idx].bfloat16()))
             y_sorted = torch.cat(res_chunks, dim=0)
+        if reference_precision:
+            # Match the reference FP32 reduction in expert order, before the BF16 cast.
+            weights = h_w.flatten().index_select(0, order)
+            out[h].index_add_(0, tok_idx, y_sorted.float() * weights[:, None])
+            continue
         y_orig = torch.empty_like(y_sorted)
         y_orig[order] = y_sorted
         y_orig = y_orig.view(num_tokens, top_k, head_dim).float() * h_w.unsqueeze(-1)
@@ -1139,6 +1144,7 @@ def magi2_mh_moe_ranked_op(
     w13_scale: torch.Tensor | None = None,
     w2_scale: torch.Tensor | None = None,
     activation_qmax: float | None = None,
+    reference_precision: bool = False,
 ) -> torch.Tensor:
     head_dim = tokens.shape[2]
     inter = w13.shape[1] // 2
@@ -1184,7 +1190,7 @@ def magi2_mh_moe_ranked_op(
             return out if out is not None else torch.empty_like(tokens)
     if fp8 or nvfp4:
         raise ValueError("MAGI-2 quantized routed experts require supported CUDA ranked routing with BF16 tokens and sigmoid scores")
-    return _mh_moe_torch_fallback(tokens, gate_fp32, expert_bias, w13, w2, top_k, route_scale, route_norm, score_func, num_heads, num_experts)
+    return _mh_moe_torch_fallback(tokens, gate_fp32, expert_bias, w13, w2, top_k, route_scale, route_norm, score_func, num_heads, num_experts, reference_precision)
 
 
 @magi2_mh_moe_ranked_op.register_fake
@@ -1204,6 +1210,7 @@ def _magi2_mh_moe_ranked_fake(
     w13_scale: torch.Tensor | None = None,
     w2_scale: torch.Tensor | None = None,
     activation_qmax: float | None = None,
+    reference_precision: bool = False,
 ) -> torch.Tensor:
     return torch.empty_like(tokens)
 
@@ -1224,6 +1231,13 @@ def magi2_fp8_split_op(h: torch.Tensor, weight: torch.Tensor, scale: torch.Tenso
 def _magi2_fp8_split_fake(h, weight, scale, bias, qmax):
     scale_shape = (h.shape[0], 1) if qmax is None else (h.shape[0],)
     return h.new_empty((h.shape[0], weight.shape[1])), h.new_empty(h.shape, dtype=torch.float8_e4m3fn), h.new_empty(scale_shape, dtype=torch.float32)
+
+
+def combine_moe_outputs(routed: torch.Tensor, shared: torch.Tensor, specific: torch.Tensor, *, shared_first: bool) -> torch.Tensor:
+    # Addition is not associative in BF16. SandAI sums both shared branches first.
+    if shared_first:
+        return routed + (shared + specific)
+    return routed + shared + specific
 
 
 @torch.library.custom_op("lightx2v::magi2_ep_moe_overlapped", mutates_args=())
@@ -1261,6 +1275,7 @@ def magi2_ep_moe_overlapped_op(
     xq: torch.Tensor | None = None,
     xs: torch.Tensor | None = None,
     ep_chunk_size: int | None = None,
+    reference_precision: bool = False,
 ) -> torch.Tensor:
     ep_group = _get_process_group(ep_group_key)
     ep_size = 1 if ep_group is None else dist.get_world_size(ep_group)
@@ -1270,7 +1285,9 @@ def magi2_ep_moe_overlapped_op(
     gate3 = get_gate_bf16x3(gate_fp32)
 
     def _routed(owned: torch.Tensor) -> torch.Tensor:
-        return magi2_mh_moe_ranked_op(owned, gate3, gate_fp32, expert_bias, w13, w2, top_k, route_scale, route_norm, score_func, local_num_heads, num_experts, w13_scale, w2_scale, activation_qmax)
+        return magi2_mh_moe_ranked_op(
+            owned, gate3, gate_fp32, expert_bias, w13, w2, top_k, route_scale, route_norm, score_func, local_num_heads, num_experts, w13_scale, w2_scale, activation_qmax, reference_precision
+        )
 
     def _merge(x: torch.Tensor) -> torch.Tensor:
         if merge_scale is not None:
@@ -1312,7 +1329,7 @@ def magi2_ep_moe_overlapped_op(
 
     if ep_size == 1:
         owned = moe_in.view(num_tokens, local_num_heads, head_dim)
-        return _merge(_routed(owned).reshape(num_tokens, moe_hidden)) + _shared() + _run_per_modality_shared()
+        return combine_moe_outputs(_merge(_routed(owned).reshape(num_tokens, moe_hidden)), _shared(), _run_per_modality_shared(), shared_first=reference_precision)
 
     from lightx2v.common.ops.attn.ulysses_a2a_quant import start_exchange
 
@@ -1349,7 +1366,7 @@ def magi2_ep_moe_overlapped_op(
     finish()
     if not overlap_ep:
         per_mod = _run_per_modality_shared()
-    return _merge(full.view(num_tokens, moe_hidden)) + agnostic + per_mod
+    return combine_moe_outputs(_merge(full.view(num_tokens, moe_hidden)), agnostic, per_mod, shared_first=reference_precision)
 
 
 @magi2_ep_moe_overlapped_op.register_fake
@@ -1387,6 +1404,7 @@ def _magi2_ep_moe_overlapped_fake(
     xq: torch.Tensor | None = None,
     xs: torch.Tensor | None = None,
     ep_chunk_size: int | None = None,
+    reference_precision: bool = False,
 ) -> torch.Tensor:
     return torch.empty_like(h_norm)
 
@@ -1889,16 +1907,14 @@ def _get_v2_mhc_w_pad(proj_weight: torch.Tensor, num_modality: int) -> tuple[tor
     """Pack FP32 mHC proj weight [M * 24, K] -> (w_hi, w_lo) each [M, K, 32] bf16 (exact FP32-precision split)."""
     total_out, k_dim = proj_weight.shape
     n_cols = total_out // num_modality
-    try:
-        ver = proj_weight._version
-    except RuntimeError:
-        ver = 0
-    key = (proj_weight.data_ptr(), ver, num_modality, proj_weight.device)
-    # Offload overwrites slot weights. Capture the conversion itself on every replay.
-    capturing = torch.cuda.is_current_stream_capturing()
-    cached = _V2_MHC_W_PAD_CACHE.get(proj_weight)
-    if not capturing and cached is not None and cached[0] == key:
-        return cached[1]
+    # Inference tensors have no version counter. Offload slots reuse the
+    # same storage for different blocks, so pointer identity is insufficient.
+    cacheable = not proj_weight.is_inference() and not torch.cuda.is_current_stream_capturing()
+    if cacheable:
+        key = (proj_weight.data_ptr(), proj_weight._version, num_modality, proj_weight.device)
+        cached = _V2_MHC_W_PAD_CACHE.get(proj_weight)
+        if cached is not None and cached[0] == key:
+            return cached[1]
     w_t = proj_weight.float().view(num_modality, n_cols, k_dim).transpose(1, 2)
     w_hi = torch.zeros((num_modality, k_dim, 32), dtype=torch.bfloat16, device=proj_weight.device)
     w_lo = torch.zeros((num_modality, k_dim, 32), dtype=torch.bfloat16, device=proj_weight.device)
@@ -1907,7 +1923,7 @@ def _get_v2_mhc_w_pad(proj_weight: torch.Tensor, num_modality: int) -> tuple[tor
     w_hi[:, :, :n_cols].copy_(hi)
     w_lo[:, :, :n_cols].copy_(lo)
     pair = (w_hi, w_lo)
-    if not capturing:
+    if cacheable:
         _V2_MHC_W_PAD_CACHE[proj_weight] = (key, pair)
     return pair
 

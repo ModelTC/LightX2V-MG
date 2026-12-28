@@ -22,6 +22,7 @@ from lightx2v.models.networks.magi2.infer.module_io import (
     Magi2RefinerPreInferOut,
 )
 from lightx2v.models.networks.magi2.kernels import (
+    combine_moe_outputs,
     get_gate_bf16x3,
     get_magi2_sage_attn2,
     get_magi2_sage_attn2_sparse,
@@ -158,6 +159,7 @@ class _Magi2BaseTransformerInfer(BaseTransformerInfer):
         arch = self.arch
         moe = mlp_w.moe_mlp
         local_num_heads = arch.moe_num_heads // self.ep_size
+        reference_precision = self.config.get("magi2_reference_precision", False)
 
         # Keep expert dispatch, independent shared projections and combine in one compiled op.
         if (
@@ -221,6 +223,7 @@ class _Magi2BaseTransformerInfer(BaseTransformerInfer):
                 xq,
                 xs,
                 self.ep_chunk_size,
+                reference_precision,
             )
 
         # Quantized / LoRA MMWeight path (uses native MMWeight.apply with EP all-to-all overlap).
@@ -249,6 +252,7 @@ class _Magi2BaseTransformerInfer(BaseTransformerInfer):
                 moe.w13_scale.tensor if moe.fp8 else None,
                 moe.w2_scale.tensor if moe.fp8 else None,
                 self.fp8_qmax,
+                reference_precision,
             ).reshape(num_tokens, moe_hidden)
             routed = mlp_w.merge_linear.apply(routed)
             agnostic = mlp_w.shared_expert_fc2.apply(swiglu7_interleaved(mlp_w.shared_expert_fc1.apply(h)))
@@ -256,7 +260,7 @@ class _Magi2BaseTransformerInfer(BaseTransformerInfer):
                 swiglu7_interleaved(mlp_w.modality_specific_shared_expert_fc1.apply(h, modality_ids)),
                 modality_ids,
             )
-            return routed + agnostic + per_mod
+            return combine_moe_outputs(routed, agnostic, per_mod, shared_first=reference_precision)
 
         send_disp = moe_in.view(num_tokens, self.ep_size, local_num_heads, head_dim).transpose(0, 1).contiguous()
         recv_disp = torch.empty_like(send_disp)
@@ -285,6 +289,7 @@ class _Magi2BaseTransformerInfer(BaseTransformerInfer):
             moe.w13_scale.tensor if moe.fp8 else None,
             moe.w2_scale.tensor if moe.fp8 else None,
             self.fp8_qmax,
+            reference_precision,
         )
         send_undisp = moe_out.view(self.ep_size, num_tokens, local_num_heads, head_dim).contiguous()
         recv_undisp = torch.empty_like(send_undisp)
@@ -302,7 +307,7 @@ class _Magi2BaseTransformerInfer(BaseTransformerInfer):
                 modality_ids,
             )
         routed_full = recv_undisp.transpose(0, 1).contiguous().view(num_tokens, moe_hidden)
-        return mlp_w.merge_linear.apply(routed_full) + agnostic + per_mod
+        return combine_moe_outputs(mlp_w.merge_linear.apply(routed_full), agnostic, per_mod, shared_first=reference_precision)
 
     def infer(self, block_weights, pre_infer_out):
         return self.infer_func(block_weights, pre_infer_out)
