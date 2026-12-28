@@ -13,7 +13,7 @@ from scripts.magi2.server import hygon_resident as service
 
 
 def test_matching_presets():
-    folder = Path(__file__).resolve().parents[2] / "configs/magi2/hygon_dcu"
+    folder = Path(__file__).resolve().parents[2] / "configs/magi2/platforms/hygon_bw1000"
     baseline = json.loads((folder / "magi2_bw1000_8gpu_sp8_ep8_bf16.json").read_text())
     for cards in (8, 16):
         config = json.loads((folder / f"magi2_bw1000_{cards}gpu_resident.json").read_text())

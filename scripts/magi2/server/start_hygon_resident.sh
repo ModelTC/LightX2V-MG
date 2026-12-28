@@ -22,5 +22,5 @@ case "${NNODES:-1}" in
     *) echo "Use one or two 8-card nodes" >&2; exit 2 ;;
 esac
 exec torchrun "${launch[@]}" --nproc-per-node=8 "$lightx2v_path/scripts/magi2/server/hygon_resident.py" \
-    --model-path "$model_path" --config "$lightx2v_path/configs/magi2/hygon_dcu/magi2_bw1000_${cards}gpu_resident.json" \
+    --model-path "$model_path" --config "$lightx2v_path/configs/magi2/platforms/hygon_bw1000/magi2_bw1000_${cards}gpu_resident.json" \
     --output "${OUTPUT_DIR:-$lightx2v_path/save_results/bw1000_${cards}}" "$@"

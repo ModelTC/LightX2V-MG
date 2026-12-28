@@ -19,7 +19,7 @@ torchrun --standalone --nproc_per_node=8 -m lightx2v.infer \
   --model_cls magi2 \
   --task t2av \
   --model_path "$model_path" \
-  --config_json "$lightx2v_path/configs/magi2/hygon_dcu/magi2_bw1000_8gpu_sp8_ep8_bf16.json" \
+  --config_json "$lightx2v_path/configs/magi2/platforms/hygon_bw1000/magi2_bw1000_8gpu_sp8_ep8_bf16.json" \
   --prompt "A golden retriever sprints across wet sand along an ocean shoreline at sunset, ocean waves crashing with natural ambient surf sound." \
   --seconds 5.0 \
   --aspect_ratio 16:9 \

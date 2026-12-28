@@ -11,7 +11,7 @@ import torch.nn.functional as F
 
 def test_bw1000_reference_settings():
     root = Path(__file__).resolve().parents[2]
-    config = json.loads((root / "configs/magi2/hygon_dcu/magi2_bw1000_8gpu_sp8_ep8_bf16.json").read_text())
+    config = json.loads((root / "configs/magi2/platforms/hygon_bw1000/magi2_bw1000_8gpu_sp8_ep8_bf16.json").read_text())
     assert config["magi2_reference_precision"]
     # This is the temporal position scale in the reference checkpoint config.
     assert config["audio_latent_fps"] == 43.066
