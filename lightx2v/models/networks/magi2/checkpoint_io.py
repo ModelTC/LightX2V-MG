@@ -568,8 +568,14 @@ def stream_magi2_units(
     moe_backend: str = "native",
     moe_offline_dir: str | None = None,
     attn_offline_dir: str | None = None,
+    fast_load: bool = False,
 ) -> Iterator[tuple[str, dict[str, torch.Tensor] | _UnpinnedCPUWeightMap]]:
     """Stream checkpoint unit-by-unit (pre_adapter, blocks.0..N-1, post_adapter) for WeightModule.load().
+
+    ``fast_load=True`` (or env ``MAGI2_FAST_LOAD=1``) replaces the mmap-backed
+    ``safe_open`` reads with :class:`FastSafetensorsReader` (aligned ``preadv`` /
+    ``O_DIRECT`` straight into the destination tensors) and overlaps the next
+    unit's reads with the current unit's layout prep and ``WeightModule.load``.
 
     ``moe_backend="mindie_fused"`` (official mode only) converts the raw BF16
     MoE tensors of each MoE block into the packed MXFP4/MXFP8 layout expected
@@ -718,6 +724,29 @@ def stream_magi2_units(
     _n_layer_slow = 0
     _layer_times: list[tuple[str, float]] = []
 
+    fast_env = os.environ.get("MAGI2_FAST_LOAD", "").strip().lower() in ("1", "true", "yes", "on")
+    fast_reader = None
+    fast_pool = None
+    if fast_load or fast_env:
+        from lightx2v.models.networks.magi2.fast_checkpoint_reader import FastSafetensorsReader
+
+        fast_reader = FastSafetensorsReader()
+        fast_io_workers = max(8, int(max_workers))
+        fast_pool = ThreadPoolExecutor(max_workers=fast_io_workers)
+        if is_rank0:
+            logger.info(f"[magi2] fast weight load: preadv/O_DIRECT reader, io_workers={fast_io_workers}, unit-prefetch window=2")
+
+    def submit_fast_unit(uname: str):
+        flat = []
+        for path, entries in units[uname].items():
+            for source_name, target_name in entries:
+                row_range = shard.row_range if (ep_suffixes and target_name.removesuffix("_scale").endswith(ep_suffixes)) else None
+                nbytes = fast_reader.tensor_nbytes(path, source_name, row_range)
+                flat.append((nbytes, path, source_name, target_name, row_range))
+        # Largest tensors first so the I/O queue is saturated immediately.
+        flat.sort(key=lambda item: item[0], reverse=True)
+        return [(target_name, fast_pool.submit(fast_reader.read, path, source_name, row_range)) for _, path, source_name, target_name, row_range in flat]
+
     def read_shard(item: tuple[str, list[tuple[str, str]]]) -> dict[str, torch.Tensor]:
         path, entries = item
         out: dict[str, torch.Tensor] = {}
@@ -727,6 +756,7 @@ def stream_magi2_units(
                 out[target_name] = _read_rows(handle, source_name, row_range=row_range)
         return out
 
+    pending_fast = None
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
         for unit_idx, uname in enumerate(unit_names, start=1):
             t_unit0 = time.perf_counter()
@@ -739,7 +769,15 @@ def stream_magi2_units(
                 unit_device = device
 
             raw: dict[str, torch.Tensor] = {}
-            if len(unit_by_shard) == 1:
+            if fast_reader is not None:
+                cur_fast = pending_fast if pending_fast is not None else submit_fast_unit(uname)
+                pending_fast = None
+                if unit_idx < total_units:
+                    # Overlap the next unit's device reads with this unit's prep/load.
+                    pending_fast = submit_fast_unit(unit_names[unit_idx])
+                for target_name, fut in cur_fast:
+                    raw[target_name] = fut.result()
+            elif len(unit_by_shard) == 1:
                 raw.update(read_shard(next(iter(unit_by_shard.items()))))
             else:
                 for shard_state in pool.map(read_shard, unit_by_shard.items()):
@@ -847,3 +885,10 @@ def stream_magi2_units(
             f"sum={sum(t for _, t in _layer_times):.1f}s max={_top[0][1]:.2f}s({_top[0][0]}) "
             f"slow_over_{_slow_s:.0f}s={len(_slow_items)} top5=[{_top_txt}]"
         )
+    if fast_reader is not None:
+        logger.info(
+            f"[magi2] fast weight load done: rank={_rank} reader_workers={fast_pool._max_workers} "
+            f"direct_bytes={fast_reader.bytes_read / (1024**3):.1f}GiB wall={time.perf_counter() - t_start:.1f}s"
+        )
+        fast_pool.shutdown(wait=False, cancel_futures=True)
+        fast_reader.close()

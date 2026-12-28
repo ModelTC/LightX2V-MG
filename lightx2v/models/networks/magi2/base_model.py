@@ -337,6 +337,7 @@ class Magi2BaseModel(BaseTransformerModel):
             moe_backend=self.config.get("magi2_moe_backend", "native"),
             moe_offline_dir=self.config.get("magi2_moe_quant_ckpt"),
             attn_offline_dir=self.config.get("magi2_attn_quant_ckpt"),
+            fast_load=bool(self.config.get("magi2_fast_load", False)),
         ):
             if uname == "pre_adapter":
                 self.pre_weight.load(unit_dict)

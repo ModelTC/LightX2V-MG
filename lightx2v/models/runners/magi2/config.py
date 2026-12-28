@@ -120,6 +120,7 @@ def load_config(deployment_config: dict) -> dict:
         "pre_post_resident": True,
         "first_block_resident": True,
         "pin_cpu_weights": True,
+        "magi2_fast_load": False,
         "use_compile": True,
         "warmup": True,
         "enable_cfg": False,
