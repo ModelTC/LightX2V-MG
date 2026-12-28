@@ -44,6 +44,8 @@ class Magi2PostInfer:
         seq: Magi2OfficialSequence,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         flat = streams.reshape(streams.shape[0], self.arch.residual_stream_dim)
+        if seq.order is not None:
+            flat = flat[seq.order.inv_perm]
         local_out = torch.zeros(flat.shape[0], self.out_dim, dtype=torch.float32, device=flat.device)
 
         v_rows = seq.local_rows[MAGI2_MODALITY_VIDEO]

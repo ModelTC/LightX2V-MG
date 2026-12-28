@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import time
@@ -552,6 +553,25 @@ def _read_rows(handle, name: str, *, row_range: tuple[int, int] | None) -> torch
     return view[start:end]
 
 
+def checkpoint_weight_sizes(checkpoint_dir, shard, linear_size):
+    """Local uncompressed sizes for the stacked BF16 block residency budget."""
+    adapters = 0
+    blocks = defaultdict(int)
+    for source, shape in checkpoint_shapes(checkpoint_dir).items():
+        name = map_official_key(source)
+        dtype = torch.float32 if is_official_fp32_key(name) else torch.bfloat16
+        nbytes = math.prod(shape) * dtype.itemsize
+        if not name.startswith("blocks."):
+            adapters += nbytes
+            continue
+        if name.endswith(_OFFICIAL_EP_SHARD_SUFFIXES):
+            nbytes //= shard.ep_size
+        elif dtype == torch.bfloat16:
+            nbytes //= linear_size
+        blocks[int(name.split(".", 2)[1])] += nbytes
+    return adapters, blocks
+
+
 def stream_magi2_units(
     *,
     checkpoint_dir: str,
@@ -565,6 +585,8 @@ def stream_magi2_units(
     pin_cpu: bool = True,
     pin_expert_down_blocks: int = 0,
     max_workers: int = 8,
+    stacked: bool = False,
+    linear_group: dist.ProcessGroup | None = None,
 ) -> Iterator[tuple[str, dict[str, torch.Tensor] | _UnpinnedCPUWeightMap]]:
     """Stream checkpoint unit-by-unit (pre_adapter, blocks.0..N-1, post_adapter) for WeightModule.load()."""
     if mode == "official":
@@ -582,6 +604,8 @@ def stream_magi2_units(
     else:
         raise ValueError(f"Unsupported MAGI-2 loader mode: {mode!r}")
 
+    if linear_group is not None:
+        rank, size = dist.get_rank(linear_group), dist.get_world_size(linear_group)
     weight_map = read_weight_map(checkpoint_dir)
     units: dict[str, dict[str, list[tuple[str, str]]]] = defaultdict(lambda: defaultdict(list))
     dropped = 0
@@ -613,6 +637,12 @@ def stream_magi2_units(
         with safe_open(path, framework="pt") as handle:
             for source_name, target_name in entries:
                 row_range = shard.row_range if (ep_suffixes and target_name.removesuffix("_scale").endswith(ep_suffixes)) else None
+                if linear_group is not None and not is_fp32_fn(target_name) and not target_name.endswith(ep_suffixes):
+                    rows, _ = handle.get_slice(source_name).get_shape()
+                    if rows % size:
+                        raise ValueError(f"Cannot shard {source_name} across {size} ranks")
+                    count = rows // size
+                    row_range = (rank * count, (rank + 1) * count)
                 out[target_name] = _read_rows(handle, source_name, row_range=row_range)
         return out
 
@@ -641,7 +671,12 @@ def stream_magi2_units(
                 tensor = raw.pop(name)
                 dtype = torch.float32 if is_fp32_fn(name) else param_dtype
 
-                if mode == "official":
+                if stacked:
+                    if tensor.dtype != dtype:
+                        raise ValueError(f"{name}: expected {dtype}, got {tensor.dtype}")
+                    if name.endswith(".attention.attn.sinks") and tensor.ndim == 1:
+                        tensor = tensor.unsqueeze(0)
+                elif mode == "official":
                     # Quantization scales follow the same EP slice, modality split and SwiGLU permutation as their weights.
                     weight_key = name.removesuffix("_scale")
                     if weight_key != name:

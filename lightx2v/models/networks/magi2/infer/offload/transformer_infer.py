@@ -49,7 +49,8 @@ class _SlotGraphs:
 class _Magi2TwoFamilyOffloadMixin:
     """Schedules resident and offloaded MM/Main WeightModule blocks via LightX2V EventSlotWeightAsyncStreamManager."""
 
-    def _init_offload_state(self, config: dict) -> None:
+    def _init_offload_state(self, config: dict, *, stacked: bool = False) -> None:
+        self._stacked_offload = stacked
         self.offload_granularity = config.get("offload_granularity", "block")
         self._slot_graphs = None
         self.load_stream = None
@@ -116,7 +117,10 @@ class _Magi2TwoFamilyOffloadMixin:
             return state
 
         caller = torch_device_module.current_stream(self.load_stream.device)
+        if self._stacked_offload:
+            self.compute_stream = caller
         self.load_stream.wait_stream(caller)
+        wait_on_host = self._stacked_offload and self.config.get("magi2_prefetch_wait_on_host", False)
 
         def _prefetch(mgr: EventSlotWeightAsyncStreamManager, slot_idx: int, pos: int, indices: list[int]) -> None:
             if mgr.contiguous_transfer is not None:
@@ -126,21 +130,20 @@ class _Magi2TwoFamilyOffloadMixin:
 
         assigned: dict[int, tuple[list[int], EventSlotWeightAsyncStreamManager, int]] = {}
         cursors: dict[int, int] = {}
-        for indices, mgr in self._family_managers:
-            count = min(2, len(indices))
-            for slot_idx in range(count):
-                b_idx = indices[slot_idx]
-                _prefetch(mgr, slot_idx, slot_idx, indices)
-                assigned[b_idx] = (indices, mgr, slot_idx)
-            cursors[id(mgr)] = count
-
         try:
+            for indices, mgr in self._family_managers:
+                count = min(2, len(indices))
+                for slot_idx in range(count):
+                    b_idx = indices[slot_idx]
+                    _prefetch(mgr, slot_idx, slot_idx, indices)
+                    assigned[b_idx] = (indices, mgr, slot_idx)
+                cursors[id(mgr)] = count
             for block_idx in range(len(blocks)):
                 if block_idx in resident:
                     state = self.run_block(block_idx, blocks[block_idx], state, *step_args)
                     continue
                 indices, mgr, slot_idx = assigned.pop(block_idx)
-                slot = mgr.wait_ready(slot_idx, stream=self.compute_stream)
+                slot = mgr.wait_ready(slot_idx, stream=self.compute_stream, wait_on_host=wait_on_host)
                 if self._slot_graphs is None:
                     state = self.run_block(block_idx, slot, state, *step_args)
                 else:
@@ -152,9 +155,13 @@ class _Magi2TwoFamilyOffloadMixin:
                     cursors[id(mgr)] = next_pos + 1
                     _prefetch(mgr, slot_idx, next_pos, indices)
                     assigned[next_idx] = (indices, mgr, slot_idx)
-            return state
-        finally:
+        except BaseException:
             self.reset_offload_managers()
+            raise
+        # Device free events also protect slots across successive denoising steps.
+        if not self._stacked_offload:
+            self.reset_offload_managers()
+        return state
 
 
 class Magi2OffloadTransformerInfer(_Magi2TwoFamilyOffloadMixin, Magi2TransformerInfer):
@@ -162,7 +169,7 @@ class Magi2OffloadTransformerInfer(_Magi2TwoFamilyOffloadMixin, Magi2Transformer
 
     def __init__(self, config: dict, arch, *, sp_group=None, ep_group=None) -> None:
         super().__init__(config, arch, sp_group=sp_group, ep_group=ep_group)
-        self._init_offload_state(config)
+        self._init_offload_state(config, stacked=config.get("weight_layout") == "stacked")
 
     @torch.no_grad()
     def infer_with_blocks_offload(self, block_weights, pre_infer_out) -> torch.Tensor:

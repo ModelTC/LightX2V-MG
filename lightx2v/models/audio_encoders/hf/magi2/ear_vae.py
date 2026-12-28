@@ -13,10 +13,10 @@ from einops import rearrange
 from loguru import logger
 from safetensors.torch import load_file
 from torch import nn
-from torch.nn.utils import weight_norm
+from torch.nn.utils import remove_weight_norm, weight_norm
 
 from lightx2v.models.networks.magi2.vae_quant import restore_vae_weights
-from lightx2v_platform.base.global_var import AI_DEVICE
+from lightx2v_platform.base.global_var import AI_DEVICE, PLATFORM
 
 try:
     from flash_attn import flash_attn_func as _flash_attn_func
@@ -195,6 +195,12 @@ class EarAttention(nn.Module):
         q = _apply_rotary_pos_emb(q.to(torch.float32), freqs).to(dtype)
         k = _apply_rotary_pos_emb(k.to(torch.float32), freqs).to(dtype)
 
+        if PLATFORM == "metax_cuda" and x.size(0) == 1:
+            from lightx2v.common.ops.attn.flash_attn import flash_attention
+
+            out = flash_attention(*(t[0].transpose(0, 1).half() for t in (q, k, v)))
+            if out is not None:
+                return self.to_out(out.reshape_as(x).to(x.dtype))
         if _flash_attn_func is not None and x.is_cuda:
             qf, kf, vf = (rearrange(t, "b h n d -> b n h d").to(torch.float16) for t in (q, k, v))
             out = _flash_attn_func(qf, kf, vf).to(dtype=x.dtype)
@@ -310,6 +316,11 @@ class Magi2EarVAE:
         del state
 
         target_device = torch.device("cpu") if cpu_offload else device
+        if PLATFORM == "metax_cuda":
+            # Fold on device before offload to preserve the convolution reduction order.
+            for layer in self.vae.modules():
+                if isinstance(layer, (nn.Conv1d, nn.ConvTranspose1d)):
+                    remove_weight_norm(layer.to(device)).to(target_device)
         self.vae.to(target_device).eval().requires_grad_(False)
 
         stats = load_file(stats_path)

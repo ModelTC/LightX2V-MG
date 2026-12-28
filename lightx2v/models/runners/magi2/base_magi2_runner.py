@@ -56,7 +56,7 @@ class Magi2BaseRunner(BaseRunner):
         if self.param_dtype != torch.bfloat16:
             raise ValueError(f"MAGI-2 requires DTYPE=BF16, got {self.param_dtype}")
 
-        torch.set_float32_matmul_precision("high")
+        torch.set_float32_matmul_precision("highest" if config.get("weight_layout") == "stacked" else "high")
         self.device = torch.device(AI_DEVICE, int(torch_device_module.current_device()))
         self.global_rank, self.world_size = get_rank_and_world_size()
         self.is_main_process = self.global_rank == 0

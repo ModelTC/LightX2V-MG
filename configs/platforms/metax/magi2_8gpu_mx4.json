@@ -1,0 +1,34 @@
+{
+  "cpu_offload": true,
+  "offload_granularity": "block",
+  "pin_cpu_memory": false,
+  "magi2_pin_cpu_weights": true,
+  "magi2_prefetch_wait_on_host": true,
+  "magi2_block_resident_gb": 44,
+  "magi2_pack_experts": true,
+  "fused_mhc_post": true,
+  "text_encoder_cpu_offload": true,
+  "vae_cpu_offload": true,
+  "vae_decode_parallel": false,
+  "feature_caching": "NoCaching",
+  "use_compile": false,
+  "warmup": false,
+  "weight_layout": "stacked",
+  "attn_type": "flash_attn2",
+  "moe_chunk_size": 32768,
+  "parallel": {
+    "seq_p_size": 8,
+    "ep_size": 8,
+    "overlap_ep": true,
+    "seq_p_attn_type": "ulysses",
+    "shard_linear": true,
+    "linear_group_size": 4
+  },
+  "request_defaults": {
+    "video_decoder": "turbo",
+    "size": [720, 1280],
+    "seconds": 5.0,
+    "infer_steps": 16,
+    "seed": 42
+  }
+}

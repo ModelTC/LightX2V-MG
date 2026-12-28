@@ -31,7 +31,6 @@ from lightx2v.common.offload.module_adapter import (
     NativeModuleBlockSource,
     temporary_device_weights,
 )
-from lightx2v.models.input_encoders.hf.q_linear import F16AccumQuantLinearFp8, QuantLinearFp8
 from lightx2v.models.networks.magi2.references import (
     FFMPEG,
     MAX_REFERENCE_SECONDS,
@@ -148,6 +147,8 @@ def _map_qwen_key(raw_key: str) -> str | None:
 
 
 def _install_fp8_linears(model: Qwen3_5Model, weight_map: dict[str, str], scheme: str) -> set[str]:
+    from lightx2v.models.input_encoders.hf.q_linear import F16AccumQuantLinearFp8, QuantLinearFp8
+
     scales = {_map_qwen_key(key) for key in weight_map if key.endswith(".weight_scale")}
     quantized = set()
     for name, module in list(model.named_modules()):
@@ -372,6 +373,9 @@ class Magi2JointQwen35Encoder:
         else:
             ids_dev = ids_cpu.to(self.device)
             embeds = model.get_input_embeddings()(ids_dev)
+
+        if not has_visual and "mm_token_type_ids" not in inputs:
+            return embeds, torch.arange(ids_dev.size(1), device=ids_dev.device)[None]
 
         if has_visual:
             with temporary_device_weights(model.visual, device=self.device, enabled=self.cpu_offload):

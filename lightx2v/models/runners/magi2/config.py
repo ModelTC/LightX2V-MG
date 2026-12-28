@@ -47,7 +47,39 @@ def _normalize_quant_scheme(scheme: str | None) -> str | None:
     return "fp8-triton" if scheme == "fp8-sgl" else scheme
 
 
+def _resolve_base_paths(config: dict, model_path: str, *, use_turbo: bool) -> None:
+    config["base_ckpt"] = _require_path(
+        config.get("base_ckpt") or os.path.join(model_path, "base"),
+        "MAGI-2 base DiT checkpoint",
+    )
+    config["audio_latent_stats_path"] = config.get("audio_latent_stats_path") or os.path.join(config["base_ckpt"], "audio_latent_stats.safetensors")
+    config["text_encoder_ckpt"] = _require_path(
+        config.get("text_encoder_ckpt") or os.path.join(model_path, "text_encoder"),
+        "Qwen3.5-27B text_encoder",
+    )
+    config["video_vae_ckpt"] = _require_path(
+        config.get("video_vae_ckpt") or os.path.join(model_path, "vae", "Wan2.2_VAE.pth"),
+        "Wan2.2_VAE.pth",
+    )
+    config["audio_vae_ckpt"] = config.get("audio_vae_ckpt") or os.path.join(model_path, "ear_vae")
+    if use_turbo:
+        config["turbo_vae_ckpt"] = _require_path(config.get("turbo_vae_ckpt") or os.path.join(model_path, "turbo_vae"), "turbo_vae checkpoint")
+
+
+def validate_deployment(config: dict) -> None:
+    if config.get("model_variant") is not None:
+        raise ValueError("Remove model_variant from MAGI-2 configs. Use --model_cls magi2 or --model_cls magi2-preview and the corresponding preset.")
+    parallel = config.get("parallel") or {}
+    if parallel.get("pp_size", 1) != 1:
+        raise ValueError("MAGI-2 does not support pipeline parallelism")
+    if parallel.get("seq_p_size", 1) < 1 or parallel.get("seq_p_attn_type", "ulysses") != "ulysses":
+        raise ValueError("MAGI-2 requires positive seq_p_size and Ulysses attention")
+    if config.get("weight_layout") not in (None, "stacked"):
+        raise ValueError("weight_layout must be stacked or omitted")
+
+
 def load_config(deployment_config: dict) -> dict:
+    validate_deployment(deployment_config)
     import torch.distributed as dist
 
     from lightx2v.models.networks.magi2.checkpoint_io import resolve_magi2_arch_config
@@ -56,24 +88,25 @@ def load_config(deployment_config: dict) -> dict:
     if not model_path:
         raise ValueError("MAGI-2 requires model_path pointing to sand-ai/MAGI-2 (or MAGI-2-Dev)")
 
+    stacked = deployment_config.get("weight_layout") == "stacked"
     config = {
         "model_cls": "magi2",
-        "attn_type": "flash_attn3",
+        "attn_type": "flash_attn2" if stacked else "flash_attn3",
         "sage2_load_balance": True,
         "use_turbo_vae": True,
-        "vae_decode_parallel": True,
+        "vae_decode_parallel": not stacked,
         "text_encoder_cpu_offload": True,
         "vae_cpu_offload": True,
-        "cpu_offload": False,
+        "cpu_offload": stacked,
         "offload_granularity": "block",
         "cpu_offload_block_contiguous": False,
         "pre_post_resident": True,
-        "first_block_resident": True,
+        "first_block_resident": not stacked,
         "pin_cpu_weights": True,
         "use_compile": True,
         "warmup": True,
         "enable_cfg": False,
-        "audio_latent_fps": MAGI2_AUDIO_LATENT_FPS,
+        "audio_latent_fps": 43.066 if stacked else MAGI2_AUDIO_LATENT_FPS,
         "time_pos_fps": 5.0,
         "request_defaults": {
             "seed": 42,
@@ -90,6 +123,9 @@ def load_config(deployment_config: dict) -> dict:
             "reference_groups": [],
         },
     }
+    if stacked:
+        config["pin_cpu_memory"] = True
+        config["video_codec_options"] = {"crf": "17", "preset": "medium", "bf": "0"}
     config = merge_config(config, deployment_config)
     if config.get("magi2_slot_graph"):
         if not config["use_compile"] or config.get("compile_backend", "default") != "default" or not config.get("magi2_fullgraph"):
@@ -99,7 +135,7 @@ def load_config(deployment_config: dict) -> dict:
         if config.get("compile_options", {}).get("triton.cudagraphs"):
             raise ValueError("Disable Inductor CUDA graphs when capturing MAGI-2 offload slots")
         config["use_cuda_graph"] = True  # Configure NCCL graph support before group initialization.
-    attention_backends = ("flash_attn3", "sage_attn2", "sage_attn2_triton", "sage_attn2_sparse", "flashinfer_nvfp4")
+    attention_backends = ("flash_attn2",) if stacked else ("flash_attn3", "sage_attn2", "sage_attn2_triton", "sage_attn2_sparse", "flashinfer_nvfp4")
     if config["attn_type"] not in attention_backends:
         raise ValueError(f"MAGI-2 attn_type must be one of {attention_backends}, got {config['attn_type']!r}")
 
@@ -121,27 +157,10 @@ def load_config(deployment_config: dict) -> dict:
         config.setdefault("share_moe_input_quant", True)
 
     # Resolve component checkpoints (official directory layout with explicit per-component overrides).
-    config["base_ckpt"] = _require_path(
-        config.get("base_ckpt") or os.path.join(model_path, "base"),
-        "MAGI-2 base DiT checkpoint",
-    )
-    config["audio_latent_stats_path"] = config.get("audio_latent_stats_path") or os.path.join(config["base_ckpt"], "audio_latent_stats.safetensors")
-    config["text_encoder_ckpt"] = _require_path(
-        config.get("text_encoder_ckpt") or os.path.join(model_path, "text_encoder"),
-        "Qwen3.5-27B text_encoder",
-    )
-    config["video_vae_ckpt"] = _require_path(
-        config.get("video_vae_ckpt") or os.path.join(model_path, "vae", "Wan2.2_VAE.pth"),
-        "Wan2.2_VAE.pth",
-    )
-    config["audio_vae_ckpt"] = config.get("audio_vae_ckpt") or os.path.join(model_path, "ear_vae")
     req_defaults = config["request_defaults"]
     if config.get("use_turbo_vae", True) or req_defaults.get("video_decoder", "turbo") == "turbo":
         config["use_turbo_vae"] = True
-        config["turbo_vae_ckpt"] = _require_path(
-            config.get("turbo_vae_ckpt") or os.path.join(model_path, "turbo_vae"),
-            "turbo_vae checkpoint",
-        )
+    _resolve_base_paths(config, model_path, use_turbo=config["use_turbo_vae"])
 
     # A quantized directory must not silently load as BF16 without its scales.
     for component, path_key in (("dit", "base_ckpt"), ("text_encoder", "text_encoder_ckpt")):
@@ -181,7 +200,7 @@ def load_config(deployment_config: dict) -> dict:
     tensor_p_size = int(parallel.get("tensor_p_size", 1))
     if tensor_p_size != 1:
         raise ValueError(f"MAGI-2 uses Ulysses SP + MoE EP and requires tensor_p_size=1, got {tensor_p_size}")
-    if cfg_p_size != 1:
+    if cfg_p_size != 1 or config["enable_cfg"]:
         raise ValueError(f"Official MAGI-2 does not use classifier-free guidance and requires cfg_p_size=1, got {cfg_p_size}")
 
     if config["attn_type"] == "sage_attn2_sparse" and seq_p_size != 8:
@@ -190,6 +209,26 @@ def load_config(deployment_config: dict) -> dict:
     configure_expert_parallelism(config, seq_p_size, arch.moe_num_heads)
     if arch.num_attention_heads % seq_p_size != 0 or arch.num_query_groups % seq_p_size != 0:
         raise ValueError(f"MAGI-2 seq_p_size ({seq_p_size}) must divide num_attention_heads ({arch.num_attention_heads}) and num_query_groups ({arch.num_query_groups})")
+
+    if stacked:
+        if parallel.get("ep_size", seq_p_size) != seq_p_size:
+            raise ValueError("Grouped MAGI-2 requires the same Ulysses SP and EP group")
+        if config.get("dit_quantized") or config.get("use_compile") or config.get("token_chunk_size"):
+            raise ValueError("Stacked MAGI-2 requires eager BF16 inference without token_chunk_size")
+        if any(parallel.get(k) for k in ("ep_quant_scheme", "seq_p_quant_scheme", "ep_chunk_size", "sp_head_chunk")):
+            raise ValueError("Stacked MAGI-2 uses unquantized, unchunked SP and EP communication")
+        chunk = config.get("moe_chunk_size", 0)
+        if type(chunk) is not int or chunk < 0:
+            raise ValueError("moe_chunk_size must be a non-negative integer")
+    if parallel.get("shard_linear") and (not stacked or seq_p_size == 1 or (config["cpu_offload"] and config["offload_granularity"] != "block")):
+        raise ValueError("shard_linear requires weight_layout=stacked, seq_p_size > 1 and resident weights or block offload")
+    if "linear_group_size" in parallel:
+        size = parallel["linear_group_size"]
+        if not parallel.get("shard_linear") or type(size) is not int or size < 2 or seq_p_size % size:
+            raise ValueError("parallel.linear_group_size requires shard_linear and must divide seq_p_size with at least two ranks")
+    devices = config.get("text_encoder_devices", 1)
+    if type(devices) is not int or devices < 1 or (devices > 1 and config["text_encoder_cpu_offload"]):
+        raise ValueError("text_encoder_devices must be positive and requires text_encoder_cpu_offload=false for multiple devices")
 
     chunk = parallel.get("sp_head_chunk", 0)
     if type(chunk) is not int or chunk < 0 or (chunk and (seq_p_size != arch.num_query_groups or arch.num_attention_heads % (seq_p_size * chunk))):
