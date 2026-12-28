@@ -15,14 +15,16 @@ tensors plus scales to MindIE-SD's two-phase public API:
 * :func:`mindiesd.fused_mhmoe` runs every forward with the cached bundle and
   the per-request ``modality_group_sizes``.
 
-Two quantization paths are supported by this adapter:
+Three quantization paths are supported by this adapter:
 
-* ``moe_precision="mixed"``  : routed MXFP4 + shared/modality MXFP8;
+* ``moe_precision="mixed"``  : routed W4A4 MXFP4 + shared/modality W8A8 MXFP8;
+* ``moe_precision="w8a8"``   : routed + shared/modality all W8A8 MXFP8
+  (``packing="mxfp8_e4m3fn"`` -> ``local_moe_ffn_w8a8``);
 * ``moe_precision="bf16"``   : no quantization, BF16 routed + shared/modality.
 
-The former ``moe_precision="w8a8"`` path (all-MXFP8 routed) was removed from
-MindIE-SD's two-phase interface (only MXFP4 routed is accepted); it raises an
-explicit error here.
+The ``w8a8`` path uses the same two-phase interface: MindIE-SD infers the
+routed packing from the uint8 weight / E8M0 scale inner dimension ratio and
+dispatches ``local_moe_ffn_w8a8`` for ``mxfp8_e4m3fn``.
 
 The quantizers below are self-contained (ported from the removed MindIE-SD
 reference quantizers / vllm-omni ``mhmoe_quant.py``) and match the Ascend 950
@@ -40,6 +42,9 @@ input width (``MHMoEConfig.hidden_size`` / ``MHMoEConfig.split_merge_dim``).
 
 from __future__ import annotations
 
+import inspect
+import logging
+import os
 import struct
 
 import torch
@@ -117,6 +122,42 @@ _MINDIESD = None
 _WEIGHTS_CACHE: dict[tuple, object] = {}
 _MAX_WEIGHTS_CACHE_ENTRIES = 128
 _ACTIVE_LOGGED = False
+_PARAMS_LOG_STATE = {"prepare": False, "forward": False, "layers": set()}
+
+
+def _tensor_desc(name: str, tensor: object, *, indent: str = "  ") -> str:
+    """Metadata-only tensor description (never reads values / syncs NPU)."""
+    if tensor is None:
+        return f"{indent}{name}: None"
+    if isinstance(tensor, tuple):
+        parts = [f"{indent}{name}: tuple(len={len(tensor)})"]
+        for i, item in enumerate(tensor):
+            parts.append(_tensor_desc(f"{name}[{i}]", item, indent=indent + "  "))
+        return "\n".join(parts)
+    if not isinstance(tensor, torch.Tensor):
+        return f"{indent}{name}: {type(tensor).__name__}={tensor!r}"
+    return (
+        f"{indent}{name}: Tensor(shape={tuple(tensor.shape)}, dtype={tensor.dtype}, device={tensor.device}, "
+        f"stride={tuple(tensor.stride())}, contiguous={tensor.is_contiguous()}, numel={tensor.numel()}, "
+        f"nbytes={tensor.numel() * tensor.element_size()}, data_ptr=0x{tensor.data_ptr():x}, "
+        f"storage_offset={tensor.storage_offset()})"
+    )
+
+
+def _emit_params_block(lines: list[str]) -> None:
+    """Log a detailed parameter block and optionally append it to MAGI2_MHMOE_PARAMS_DUMP."""
+    text = "\n".join(lines)
+    logging.getLogger(__name__).info("%s", text)
+    dump_path = os.environ.get("MAGI2_MHMOE_PARAMS_DUMP", "").strip()
+    if dump_path:
+        try:
+            parent = os.path.dirname(dump_path)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            with open(dump_path, "a", encoding="utf-8") as handle:
+                handle.write(text + "\n")
+        except OSError as exc:  # pragma: no cover - depends on runtime filesystem
+            logging.getLogger(__name__).warning("failed to append fused_mhmoe param dump %s: %s", dump_path, exc)
 
 
 # --------------------------------------------------------------------------
@@ -560,6 +601,7 @@ def _prepare_weights(
     route_norm: bool,
     score_func: str,
     ep_world_size: int,
+    ep_rank: int,
     moe_precision: str,
     layer_idx: int,
 ):
@@ -569,7 +611,7 @@ def _prepare_weights(
     ``shared_expert`` (slot 0) and ``modality_expert`` (slots 1..3).  Both are
     adjacent slices of the same storage, so MindIE-SD's merge is zero-copy.
     """
-    quantized = moe_precision == QUANT_PRECISION_MIXED
+    quantized = moe_precision in (QUANT_PRECISION_MIXED, QUANT_PRECISION_W8A8)
     shared_count = int(w_shared_fc1.shape[0])
     expected_shared_count = 1 + 3
     if shared_count != expected_shared_count:
@@ -607,7 +649,7 @@ def _prepare_weights(
         down_arg = w_down
         shared_expert = (w_shared_fc1[0:1], w_shared_fc2[0:1])
         modality_expert = (w_shared_fc1[1:expected_shared_count], w_shared_fc2[1:expected_shared_count])
-    return mindiesd.prepare_mhmoe_weights(
+    prepare_kwargs = dict(
         split_weight=split_weight,
         merge_weight=merge_weight,
         router_weight=router_weight,
@@ -624,6 +666,53 @@ def _prepare_weights(
         route_norm=bool(route_norm),
         route_scale=float(route_scale),
     )
+    weights = mindiesd.prepare_mhmoe_weights(**prepare_kwargs)
+    if ep_rank == 0 and not _PARAMS_LOG_STATE["prepare"]:
+        _PARAMS_LOG_STATE["prepare"] = True
+        lines = [
+            "[magi2][fused_mhmoe.params] ==== MindIE-SD fused_mhmoe interface parameters ====",
+            f"[magi2][fused_mhmoe.params] mindiesd file={getattr(mindiesd, '__file__', None)} version={getattr(mindiesd, '__version__', None)}",
+            f"[magi2][fused_mhmoe.params] prepare_mhmoe_weights signature: {inspect.signature(mindiesd.prepare_mhmoe_weights)}",
+            f"[magi2][fused_mhmoe.params] fused_mhmoe signature: {inspect.signature(mindiesd.fused_mhmoe)}",
+            (
+                f"[magi2][fused_mhmoe.params] prepare_mhmoe_weights kwargs "
+                f"(layer_idx={layer_idx}, ep_rank={ep_rank}/{ep_world_size}, moe_precision={moe_precision!r}, "
+                f"quantized={quantized}, rank_global={torch.distributed.get_rank() if torch.distributed.is_initialized() else 0}):"
+            ),
+        ]
+        for name, value in prepare_kwargs.items():
+            if isinstance(value, (torch.Tensor, tuple)) or value is None:
+                lines.append(_tensor_desc(name, value))
+            else:
+                lines.append(f"  {name}: {type(value).__name__}={value!r}")
+        lines.append(
+            f"[magi2][fused_mhmoe.params] returned MHMoEWeights: class={type(weights).__name__} "
+            f"quantized={weights.quantized} routed_packing={getattr(weights, 'routed_packing', None)} id={id(weights)}"
+        )
+        lines.append(f"  weights.config: {weights.config}")
+        lines.append(f"  weights.parallel_config: {weights.parallel_config}")
+        for ref_name in ("gate_weight", "up_weight", "down_weight"):
+            ref = getattr(weights, ref_name)
+            if hasattr(ref, "weight"):
+                lines.append(_tensor_desc(f"weights.{ref_name}.weight", ref.weight))
+                lines.append(_tensor_desc(f"weights.{ref_name}.scale", ref.scale))
+                lines.append(
+                    f"  weights.{ref_name}: packing={getattr(ref, 'packing', None)} layout={getattr(ref, 'layout', None)} "
+                    f"expert_range={getattr(ref, 'expert_range', None)} head_range={getattr(ref, 'head_range', None)}"
+                )
+            else:
+                lines.append(_tensor_desc(f"weights.{ref_name}.tensor", ref.tensor))
+        for stack_name in ("shared_expert", "modality_expert", "stacked_experts"):
+            stack = getattr(weights, stack_name)
+            if stack is None:
+                lines.append(f"  weights.{stack_name}: None")
+                continue
+            lines.append(_tensor_desc(f"weights.{stack_name}.w_fc1", stack.w_fc1))
+            lines.append(_tensor_desc(f"weights.{stack_name}.w_fc2", stack.w_fc2))
+            lines.append(_tensor_desc(f"weights.{stack_name}.w_fc1_scale", stack.w_fc1_scale))
+            lines.append(_tensor_desc(f"weights.{stack_name}.w_fc2_scale", stack.w_fc2_scale))
+        _emit_params_block(lines)
+    return weights
 
 
 def fused_mhmoe_forward(
@@ -666,11 +755,7 @@ def fused_mhmoe_forward(
     forward then only calls ``fused_mhmoe(hidden_states, weights,
     modality_group_sizes=...)``.
     """
-    if moe_precision == QUANT_PRECISION_W8A8:
-        raise ValueError(
-            "moe_precision='w8a8' is not supported by MindIE-SD's two-phase fused_mhmoe interface (PR #1235 only accepts MXFP4 routed weights for moe_precision='mixed' or BF16 for 'bf16')"
-        )
-    if moe_precision not in (QUANT_PRECISION_MIXED, QUANT_PRECISION_BF16):
+    if moe_precision not in VALID_MOE_PRECISIONS:
         raise ValueError(f"moe_precision must be one of {VALID_MOE_PRECISIONS}, got {moe_precision!r}")
     mindiesd = _load_mindiesd()
     if not isinstance(hidden_states, torch.Tensor) or hidden_states.ndim != 2:
@@ -744,6 +829,7 @@ def fused_mhmoe_forward(
             route_norm=route_norm,
             score_func=score_func,
             ep_world_size=ep_world_size,
+            ep_rank=int(ep_rank),
             moe_precision=moe_precision,
             layer_idx=layer_idx,
         )
@@ -753,6 +839,34 @@ def fused_mhmoe_forward(
 
     if tokens <= 0:
         return torch.zeros((tokens, int(hidden_size)), dtype=hidden_states.dtype, device=device)
+
+    if ep_rank == 0:
+        if not _PARAMS_LOG_STATE["forward"]:
+            _PARAMS_LOG_STATE["forward"] = True
+            _emit_params_block(
+                [
+                    "[magi2][fused_mhmoe.params] ==== MindIE-SD fused_mhmoe forward call ====",
+                    (
+                        f"[magi2][fused_mhmoe.params] call: mindiesd.fused_mhmoe(hidden_states, weights, "
+                        f"modality_group_sizes={groups!r}, token_state=None) layer_idx={layer_idx} "
+                        f"moe_precision={moe_precision!r} ep_rank={ep_rank}/{ep_world_size}"
+                    ),
+                    _tensor_desc("hidden_states", hidden_states),
+                    (f"  weights: {type(weights).__name__} id={id(weights)} quantized={weights.quantized} routed_packing={getattr(weights, 'routed_packing', None)}"),
+                    f"  modality_group_sizes={groups!r} token_state=None",
+                ]
+            )
+        if int(layer_idx) not in _PARAMS_LOG_STATE["layers"]:
+            _PARAMS_LOG_STATE["layers"].add(int(layer_idx))
+            _emit_params_block(
+                [
+                    (
+                        f"[magi2][fused_mhmoe.params] layer={layer_idx} precision={moe_precision} tokens={tokens} "
+                        f"modality_group_sizes={groups} hidden={tuple(hidden_states.shape)}/{hidden_states.dtype} "
+                        f"routed_packing={getattr(weights, 'routed_packing', None)} weights_id={id(weights)}"
+                    )
+                ]
+            )
 
     out = mindiesd.fused_mhmoe(hidden_states, weights, modality_group_sizes=groups)
 
