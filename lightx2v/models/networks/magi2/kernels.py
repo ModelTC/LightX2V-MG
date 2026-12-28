@@ -64,7 +64,8 @@ ROUTE_NORM_EPS = 1e-12
 # ---------------------------------------------------------------------------
 
 _PG_REGISTRY: dict[int, dist.ProcessGroup] = {}
-_PG_TO_KEY: dict[int, int] = {}
+_PG_TO_KEY: dict[tuple[int, str], int] = {}
+_PG_EXCHANGES = {}
 _STAGING_BUFFER_CACHE: dict[tuple, torch.Tensor] = {}
 _NUM_SMS_CACHE: dict[int, int] = {}
 _TRITON_ALLOC_SET = False
@@ -76,14 +77,19 @@ _V2_MHC_W_PAD_CACHE = WeakTensorKeyDictionary()
 _QKV_G_FUSED_CACHE = WeakTensorKeyDictionary()
 
 
-def register_process_group(group: dist.ProcessGroup | None) -> int:
+def register_process_group(group: dist.ProcessGroup | None, mode: str = "flat") -> int:
     """Register a ProcessGroup and return a stable integer key for custom_op args."""
     if group is None:
         return 0
-    obj_id = id(group)
+    # The same mesh can be reused by a runner with a different transport.
+    obj_id = (id(group), mode)
     if obj_id in _PG_TO_KEY:
         return _PG_TO_KEY[obj_id]
     key = len(_PG_REGISTRY) + 1
+    if mode != "flat":
+        from lightx2v_platform.ops.a2a.hygon_dcu import HygonMagi2Exchange
+
+        _PG_EXCHANGES[key] = HygonMagi2Exchange(group, mode)
     _PG_REGISTRY[key] = group
     _PG_TO_KEY[obj_id] = key
     return key
@@ -93,6 +99,15 @@ def _get_process_group(key: int) -> dist.ProcessGroup | None:
     if key <= 0:
         return None
     return _PG_REGISTRY[key]
+
+
+def start_magi2_ep_exchange(send, group_key, scheme=None, *, target=None):
+    exchange = _PG_EXCHANGES.get(group_key)
+    if exchange is not None:
+        return exchange.start(send, target=target)
+    from lightx2v.common.ops.attn.ulysses_a2a_quant import start_exchange
+
+    return start_exchange(send, _get_process_group(group_key), scheme, target=target)
 
 
 def _ensure_triton_allocator(device: torch.device) -> int:
@@ -1103,7 +1118,7 @@ def _mh_moe_torch_fallback(
         if hygon_bf16:
             from lightx2v_platform.ops.moe.hygon_dcu.magi2 import batched_experts
 
-            y_sorted = batched_experts(gathered, sorted_ids, counts, w13_h, w2_h, _swiglu7_interleaved_torch)
+            y_sorted = batched_experts(gathered, sorted_ids, counts, w13_h, w2_h, _swiglu7_interleaved_torch, swiglu7_interleaved)
         else:
             splits = torch.split(gathered, counts, dim=0)
             res_chunks = []
@@ -1331,8 +1346,6 @@ def magi2_ep_moe_overlapped_op(
         owned = moe_in.view(num_tokens, local_num_heads, head_dim)
         return combine_moe_outputs(_merge(_routed(owned).reshape(num_tokens, moe_hidden)), _shared(), _run_per_modality_shared(), shared_first=reference_precision)
 
-    from lightx2v.common.ops.attn.ulysses_a2a_quant import start_exchange
-
     # Decode return traffic directly into token-major slices, ready for merge.
     heads = moe_in.view(num_tokens, ep_size, local_num_heads, head_dim)
     full = torch.empty_like(heads)
@@ -1340,7 +1353,7 @@ def magi2_ep_moe_overlapped_op(
     chunks = heads.split(chunk)
 
     def dispatch(part):
-        return start_exchange(part.transpose(0, 1), ep_group, ep_quant_scheme)
+        return start_magi2_ep_exchange(part.transpose(0, 1), ep_group_key, ep_quant_scheme)
 
     receive = dispatch(chunks[0])
     if overlap_ep:
@@ -1359,7 +1372,7 @@ def magi2_ep_moe_overlapped_op(
         if finish is not None:
             finish()
         target = full.narrow(0, i * chunk, len(part)).transpose(0, 1)
-        finish = start_exchange(routed.view_as(target), ep_group, ep_quant_scheme, target=target)
+        finish = start_magi2_ep_exchange(routed.view_as(target), ep_group_key, ep_quant_scheme, target=target)
         del routed
     if overlap_ep:
         per_mod = _run_per_modality_shared()
@@ -2161,7 +2174,9 @@ def _magi2_qkvg_linear_fake(
     return x.new_empty((*x.shape[:-1], qkv_weight.shape[0] + g_weight.shape[0]), dtype=qkv_weight.dtype)
 
 
-def _sp_exchange(send, group, quant_scheme):
+def _sp_exchange(send, group, quant_scheme, exchange=None):
+    if exchange is not None:
+        return exchange.start(send)()
     if quant_scheme:
         from lightx2v.common.ops.attn.ulysses_a2a_quant import quantized_all_to_all
 
@@ -2177,34 +2192,38 @@ def _ulysses_packed_qkv_a2a(
     v: torch.Tensor,
     sp_group: dist.ProcessGroup,
     quant_scheme: str | None = None,
+    exchange=None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """All-to-all packed Q/K/V `[S_local, H, D] -> [S_full, H_local, D]` using one collective."""
     sp_size = dist.get_world_size(sp_group)
     seq_local, num_q, head_dim = q.shape
     _, num_kv, _ = k.shape
     local_q = num_q // sp_size
-    local_kv = num_kv // sp_size
+    local_kv = max(1, num_kv // sp_size)
     total_local_heads = local_q + 2 * local_kv
 
     send_buf = q.new_empty((sp_size, seq_local, total_local_heads, head_dim))
     send_buf[:, :, :local_q, :].copy_(q.view(seq_local, sp_size, local_q, head_dim).permute(1, 0, 2, 3))
-    send_buf[:, :, local_q : local_q + local_kv, :].copy_(k.view(seq_local, sp_size, local_kv, head_dim).permute(1, 0, 2, 3))
-    send_buf[:, :, local_q + local_kv :, :].copy_(v.view(seq_local, sp_size, local_kv, head_dim).permute(1, 0, 2, 3))
+    # Broadcast GQA K/V over adjacent ranks sharing one head, directly into the send buffer.
+    kv_groups = min(sp_size, num_kv)
+    grouped = send_buf.view(kv_groups, sp_size // kv_groups, seq_local, total_local_heads, head_dim)
+    grouped[:, :, :, local_q : local_q + local_kv].copy_(k.view(seq_local, kv_groups, local_kv, head_dim).transpose(0, 1).unsqueeze(1))
+    grouped[:, :, :, local_q + local_kv :].copy_(v.view(seq_local, kv_groups, local_kv, head_dim).transpose(0, 1).unsqueeze(1))
 
-    recv_buf = _sp_exchange(send_buf, sp_group, quant_scheme)
+    recv_buf = _sp_exchange(send_buf, sp_group, quant_scheme, exchange)
     del send_buf
 
     flat = recv_buf.view(sp_size * seq_local, total_local_heads, head_dim)
     return flat[:, :local_q, :].contiguous(), flat[:, local_q : local_q + local_kv, :].contiguous(), flat[:, local_q + local_kv :, :].contiguous()
 
 
-def _ulysses_out_a2a(out: torch.Tensor, sp_group: dist.ProcessGroup, quant_scheme: str | None = None) -> torch.Tensor:
+def _ulysses_out_a2a(out: torch.Tensor, sp_group: dist.ProcessGroup, quant_scheme: str | None = None, exchange=None) -> torch.Tensor:
     """All-to-all attention output `[S_full, H_local, D] -> [S_local, H, D]`."""
     sp_size = dist.get_world_size(sp_group)
     seq_full, local_h, head_dim = out.shape
     seq_local = seq_full // sp_size
     send_buf = out.view(sp_size, seq_local, local_h, head_dim).contiguous()
-    recv_buf = _sp_exchange(send_buf, sp_group, quant_scheme)
+    recv_buf = _sp_exchange(send_buf, sp_group, quant_scheme, exchange)
     return recv_buf.permute(1, 0, 2, 3).contiguous().view(seq_local, sp_size * local_h, head_dim)
 
 
@@ -2236,22 +2255,29 @@ def _qknorm_rope_pack_kernel(
     local_heads: tl.constexpr = local_q + 2 * local_kv
     HALF_ROT: tl.constexpr = ROT_D // 2
 
+    # One program per transmitted head. Consecutive KV lanes read
+    # the same source head on SP16, without expanding the projection.
+    sent_kv: tl.constexpr = sp_size * local_kv
+    src_h = h
+    if sp_size > num_kv:
+        src_h = tl.where(h < num_q, h, num_q + (h - num_q) // (sp_size // num_kv))
+
     if h < num_q:
         sp_r = h // local_q
         dest_h = h % local_q
-    elif h < num_q + num_kv:
+    elif h < num_q + sent_kv:
         hk = h - num_q
         sp_r = hk // local_kv
         dest_h = local_q + (hk % local_kv)
     else:
-        hv = h - num_q - num_kv
+        hv = h - num_q - sent_kv
         sp_r = hv // local_kv
         dest_h = local_q + local_kv + (hv % local_kv)
 
-    src_base = t * qkv_stride_t + h * D
+    src_base = t * qkv_stride_t + src_h * D
     dst_base = ((sp_r * T + t) * local_heads + dest_h) * D
 
-    if h >= num_q + num_kv:
+    if src_h >= num_q + num_kv:
         d_full = tl.arange(0, D)
         val = tl.load(qkv_ptr + src_base[:, None] + d_full[None, :], mask=tmask[:, None])
         tl.store(out_ptr + dst_base[:, None] + d_full[None, :], val, mask=tmask[:, None])
@@ -2395,10 +2421,10 @@ def _pack_sp_heads(qkv, q_norm_w, k_norm_w, rope, modality_ids, num_modality, nu
     seq_local = qkv.size(0)
     rot_d = rope.size(-1)
     local_q = num_q // sp_size
-    local_kv = num_kv // sp_size
+    local_kv = max(1, num_kv // sp_size)
     total_local_heads = local_q + 2 * local_kv
     send_buf = qkv.new_empty((sp_size, seq_local, total_local_heads, head_dim))
-    _qknorm_rope_pack_kernel[(num_q + 2 * num_kv, triton.cdiv(seq_local, 16))](
+    _qknorm_rope_pack_kernel[(sp_size * total_local_heads, triton.cdiv(seq_local, 16))](
         qkv,
         q_norm_w.contiguous(),
         k_norm_w.contiguous(),
@@ -2435,6 +2461,7 @@ def _fused_qknorm_rope_sp_prep(
     eps: float,
     sp_group: dist.ProcessGroup | None,
     quant_scheme: str | None = None,
+    exchange=None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     sp_size = 1 if sp_group is None else dist.get_world_size(sp_group)
     seq_local = qkv.shape[0]
@@ -2442,17 +2469,17 @@ def _fused_qknorm_rope_sp_prep(
     if not qkv.is_cuda or head_dim != 128 or rot_d % 2 != 0 or rot_d // 2 > 64 or head_dim - rot_d < 0 or head_dim - rot_d > 64:
         q, k, v = _qknorm_rope_pack_torch_fallback(qkv, q_norm_w, k_norm_w, rope, modality_ids, num_modality, num_q, num_kv, head_dim, eps, qkv.dtype)
         if sp_size > 1 and sp_group is not None:
-            return _ulysses_packed_qkv_a2a(q, k, v, sp_group, quant_scheme)
+            return _ulysses_packed_qkv_a2a(q, k, v, sp_group, quant_scheme, exchange)
         return q, k, v
 
     if qkv.stride(1) != 1:
         qkv = qkv.contiguous()
     local_q = num_q // sp_size
-    local_kv = num_kv // sp_size
+    local_kv = max(1, num_kv // sp_size)
     total_local_heads = local_q + 2 * local_kv
     send_buf = _pack_sp_heads(qkv, q_norm_w, k_norm_w, rope, modality_ids, num_modality, num_q, num_kv, head_dim, eps, sp_size)
     if sp_size > 1 and sp_group is not None:
-        recv_buf = _sp_exchange(send_buf, sp_group, quant_scheme)
+        recv_buf = _sp_exchange(send_buf, sp_group, quant_scheme, exchange)
     else:
         recv_buf = send_buf
     del send_buf
@@ -2483,20 +2510,21 @@ def _fused_sp_out_gate(
     gate: torch.Tensor,
     sp_group: dist.ProcessGroup | None,
     quant_scheme: str | None = None,
+    exchange=None,
 ) -> torch.Tensor:
     seq_full, local_h, head_dim = out.shape
     sp_size = 1 if sp_group is None else dist.get_world_size(sp_group)
     seq_local = seq_full // sp_size
     if not out.is_cuda or head_dim != 128:
         if sp_size > 1 and sp_group is not None:
-            out = _ulysses_out_a2a(out, sp_group, quant_scheme)
+            out = _ulysses_out_a2a(out, sp_group, quant_scheme, exchange)
         return (out.float() * torch.sigmoid(gate.float()).unsqueeze(-1)).to(out.dtype).reshape(seq_local, sp_size * local_h * head_dim)
 
     if gate.stride(1) != 1:
         gate = gate.contiguous()
     if sp_size > 1 and sp_group is not None:
         send_buf = out.view(sp_size, seq_local, local_h, head_dim).contiguous()
-        recv_buf = _sp_exchange(send_buf, sp_group, quant_scheme)
+        recv_buf = _sp_exchange(send_buf, sp_group, quant_scheme, exchange)
     else:
         recv_buf = out.view(1, seq_local, local_h, head_dim).contiguous()
     return _gate_received(recv_buf, gate)
@@ -2748,7 +2776,8 @@ def magi2_sink_attn_qkv_op(
         if peers == num_kv and peers > 1 and num_q % (peers * sp_head_chunk) == 0 and head_dim == 128 and qkv.is_cuda and 64 <= rope.size(-1) <= 128 and rope.size(-1) % 2 == 0:
             send = _pack_sp_heads(qkv.contiguous(), q_norm_w, k_norm_w, rope, modality_ids, num_modality, num_q, num_kv, head_dim, eps, peers)
             return _pipelined_sp_attention(send, gate, sinks_arg, used_tokens, softmax_scale, sp_group, seq_p_quant_scheme, sp_head_chunk, scale_candidates)
-    q, k, v = _fused_qknorm_rope_sp_prep(qkv, q_norm_w, k_norm_w, rope, modality_ids, num_modality, num_q, num_kv, head_dim, eps, sp_group, seq_p_quant_scheme)
+    exchange = _PG_EXCHANGES.get(sp_group_key)
+    q, k, v = _fused_qknorm_rope_sp_prep(qkv, q_norm_w, k_norm_w, rope, modality_ids, num_modality, num_q, num_kv, head_dim, eps, sp_group, seq_p_quant_scheme, exchange)
     if attn_type in ("flash_attn3", "flash_attn_hygon_dcu"):
         out = _run_fa_with_sinks(q, k, v, sinks_arg, used_tokens, softmax_scale, attn_type)
     elif attn_type in ("sage_attn2", "sage_attn2_triton"):
@@ -2763,7 +2792,7 @@ def magi2_sink_attn_qkv_op(
     else:
         raise ValueError(f"Unsupported MAGI-2 attn_type: {attn_type!r}")
     del q, k, v
-    return _fused_sp_out_gate(out, gate, sp_group, seq_p_quant_scheme)
+    return _fused_sp_out_gate(out, gate, sp_group, seq_p_quant_scheme, exchange)
 
 
 @magi2_sink_attn_qkv_op.register_fake

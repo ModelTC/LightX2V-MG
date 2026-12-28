@@ -38,6 +38,7 @@ from lightx2v.models.networks.magi2.kernels import (
     mix_residual_streams,
     register_process_group,
     split_modality_ids,
+    start_magi2_ep_exchange,
     swiglu7_interleaved,
 )
 from lightx2v.models.networks.magi2.weights.common import (
@@ -77,8 +78,9 @@ class _Magi2BaseTransformerInfer(BaseTransformerInfer):
         self.arch = arch
         self.sp_group = sp_group
         self.ep_group = ep_group
-        self.sp_group_key = register_process_group(sp_group)
-        self.ep_group_key = register_process_group(ep_group)
+        exchange_mode = (config.get("parallel") or {}).get("hygon_all_to_all", "flat")
+        self.sp_group_key = register_process_group(sp_group, exchange_mode)
+        self.ep_group_key = register_process_group(ep_group, exchange_mode)
         self.sp_size = 1 if sp_group is None else dist.get_world_size(sp_group)
         self.sp_rank = 0 if sp_group is None else dist.get_rank(sp_group)
         self.ep_size = 1 if ep_group is None else dist.get_world_size(ep_group)
@@ -263,14 +265,12 @@ class _Magi2BaseTransformerInfer(BaseTransformerInfer):
             return combine_moe_outputs(routed, agnostic, per_mod, shared_first=reference_precision)
 
         send_disp = moe_in.view(num_tokens, self.ep_size, local_num_heads, head_dim).transpose(0, 1).contiguous()
-        recv_disp = torch.empty_like(send_disp)
+        receive = start_magi2_ep_exchange(send_disp, self.ep_group_key)
+        if not self.overlap_ep:
+            recv_disp = receive()
+        agnostic = mlp_w.shared_expert_fc2.apply(swiglu7_interleaved(mlp_w.shared_expert_fc1.apply(h)))
         if self.overlap_ep:
-            work = dist.all_to_all_single(recv_disp, send_disp, group=self.ep_group, async_op=True)
-            agnostic = mlp_w.shared_expert_fc2.apply(swiglu7_interleaved(mlp_w.shared_expert_fc1.apply(h)))
-            work.wait()
-        else:
-            dist.all_to_all_single(recv_disp, send_disp, group=self.ep_group)
-            agnostic = mlp_w.shared_expert_fc2.apply(swiglu7_interleaved(mlp_w.shared_expert_fc1.apply(h)))
+            recv_disp = receive()
 
         owned = recv_disp.reshape(self.ep_size * num_tokens, local_num_heads, head_dim)
         moe_out = magi2_mh_moe_ranked_op(
@@ -292,20 +292,15 @@ class _Magi2BaseTransformerInfer(BaseTransformerInfer):
             reference_precision,
         )
         send_undisp = moe_out.view(self.ep_size, num_tokens, local_num_heads, head_dim).contiguous()
-        recv_undisp = torch.empty_like(send_undisp)
+        receive = start_magi2_ep_exchange(send_undisp, self.ep_group_key)
+        if not self.overlap_ep:
+            recv_undisp = receive()
+        per_mod = mlp_w.modality_specific_shared_expert_fc2.apply(
+            swiglu7_interleaved(mlp_w.modality_specific_shared_expert_fc1.apply(h, modality_ids)),
+            modality_ids,
+        )
         if self.overlap_ep:
-            work = dist.all_to_all_single(recv_undisp, send_undisp, group=self.ep_group, async_op=True)
-            per_mod = mlp_w.modality_specific_shared_expert_fc2.apply(
-                swiglu7_interleaved(mlp_w.modality_specific_shared_expert_fc1.apply(h, modality_ids)),
-                modality_ids,
-            )
-            work.wait()
-        else:
-            dist.all_to_all_single(recv_undisp, send_undisp, group=self.ep_group)
-            per_mod = mlp_w.modality_specific_shared_expert_fc2.apply(
-                swiglu7_interleaved(mlp_w.modality_specific_shared_expert_fc1.apply(h, modality_ids)),
-                modality_ids,
-            )
+            recv_undisp = receive()
         routed_full = recv_undisp.transpose(0, 1).contiguous().view(num_tokens, moe_hidden)
         return combine_moe_outputs(mlp_w.merge_linear.apply(routed_full), agnostic, per_mod, shared_first=reference_precision)
 

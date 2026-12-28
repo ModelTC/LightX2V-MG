@@ -1,0 +1,95 @@
+# SPDX-License-Identifier: Apache-2.0
+"""MAGI-2 interleaved expert activation checks. The final test runs on a DTK device."""
+
+import os
+from unittest.mock import Mock
+
+import pytest
+import torch
+
+from lightx2v_platform.ops.moe.hygon_dcu import magi2
+
+
+@pytest.fixture(autouse=True)
+def reset_cache(monkeypatch):
+    monkeypatch.setattr(magi2, "_FUSED_ACT_STATUS", {})
+
+
+def _reference(x):
+    gate, up = x.float().unflatten(-1, (-1, 2)).unbind(-1)
+    gate = gate.clamp(max=7)
+    return (gate * (gate * 1.702).sigmoid() * (up.clamp(-7, 7) + 1)).to(x.dtype)
+
+
+def test_verified_once_per_width():
+    x = torch.randn(2, 259, 8, dtype=torch.bfloat16)
+    reference = Mock(side_effect=_reference)
+    fused = Mock(side_effect=_reference)
+    for batch in (x, x[:, :4], x[..., :4]):
+        torch.testing.assert_close(magi2._checked_swiglu(batch, reference, fused), _reference(batch))
+    assert fused.call_count == 3
+    assert reference.call_count == 2
+    assert all(call.args[0].shape[0] <= 128 for call in reference.call_args_list)
+
+
+@pytest.mark.parametrize("failure", ["split_halves", "compile", "shape"])
+def test_failed_kernel_falls_back_without_retry(failure):
+    x = torch.tensor([[[9, -11, -1.5, 2]]], dtype=torch.bfloat16)
+
+    def broken(t):
+        if failure == "compile":
+            raise RuntimeError("kernel compilation failed")
+        if failure == "shape":
+            return _reference(t).squeeze(0)
+        return _reference(t[..., [0, 2, 1, 3]])
+
+    fused = Mock(side_effect=broken)
+    for _ in range(2):
+        torch.testing.assert_close(magi2._checked_swiglu(x, _reference, fused), _reference(x))
+    fused.assert_called_once()
+
+
+def test_oom_is_not_swallowed():
+    x = torch.ones(1, 1, 4, dtype=torch.bfloat16)
+    with pytest.raises(torch.OutOfMemoryError):
+        magi2._checked_swiglu(x, _reference, Mock(side_effect=torch.OutOfMemoryError))
+
+
+def test_cpu_skips_fused_callback(monkeypatch):
+    monkeypatch.setenv("MAGI2_FUSED_ACT", "1")
+    x = torch.ones(2, 2, dtype=torch.bfloat16)
+    w13 = torch.ones(1, 4, 2, dtype=x.dtype)
+    w2 = torch.ones(1, 2, 2, dtype=x.dtype)
+    fused = Mock()
+    magi2.batched_experts(x, torch.zeros(2, dtype=torch.long), [2], w13, w2, _reference, fused)
+    fused.assert_not_called()
+
+
+@pytest.mark.skipif(os.getenv("PLATFORM") != "hygon_dcu" or not torch.cuda.is_available(), reason="requires a Hygon DCU")
+def test_dtk_expert_path_uses_triton(monkeypatch):
+    pytest.importorskip("triton")
+    from lightx2v.models.networks.magi2 import kernels
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    rng = torch.Generator(device=device).manual_seed(42)
+    experts, dim, width = 3, 512, 2048
+
+    def rand(*shape):
+        return torch.randn(*shape, device=device, generator=rng, dtype=torch.bfloat16)
+
+    x = rand(257, 1, dim)
+    gate = rand(experts, dim).float()
+    bias = torch.zeros(experts, device=device)
+    w13 = rand(experts, 2 * width, dim) * 0.08
+    w2 = rand(experts, dim, width) * 0.025
+
+    def run():
+        return kernels._mh_moe_torch_fallback(x, gate, bias, w13, w2, 2, 5.16, True, "sigmoid", 1, experts, reference_precision=True).float()
+
+    monkeypatch.setenv("MAGI2_FUSED_ACT", "0")
+    ref = run()
+    assert not magi2._FUSED_ACT_STATUS
+    monkeypatch.setenv("MAGI2_FUSED_ACT", "1")
+    result = run()
+    assert magi2._FUSED_ACT_STATUS[(device, 2 * width)]
+    assert (result - ref).norm() < 1e-3 * ref.norm()

@@ -10,7 +10,7 @@ import torch
 import torch.distributed as dist
 from loguru import logger
 
-from lightx2v.models.networks.magi2.kernels import clear_magi2_runtime_caches
+from lightx2v.models.networks.magi2.kernels import clear_magi2_runtime_caches, register_process_group
 from lightx2v.models.networks.magi2.output_spec import MAGI2_AUDIO_SAMPLE_RATE
 from lightx2v.models.runners.base_runner import BaseRunner
 from lightx2v.server.metrics import monitor_cli
@@ -121,6 +121,13 @@ class Magi2BaseRunner(BaseRunner):
                 pg_ep = dist.new_group(ep_ranks)
                 if self.global_rank in ep_ranks:
                     self.ep_group = pg_ep
+
+        mode = (self.config.get("parallel") or {}).get("hygon_all_to_all", "flat")
+        if mode != "flat":
+            # Create collectives before rank-specific model loading can fail.
+            if self.sp_group is None or self.sp_group is not self.ep_group:
+                raise ValueError("Hierarchical exchange requires a shared SP/EP group")
+            register_process_group(self.sp_group, mode)
 
         logger.info(f"[{self.config.get('model_cls', 'magi2')} rank={self.global_rank}] topology: world={self.world_size}, cfg={self.cfg_p_size}, sp={sp_size}, ep={ep_size}")
 

@@ -53,6 +53,52 @@ ffmpeg -i save_results/bw1000.mp4 -map 0:v:0 -map 0:a:0 \
 
 一次 MAGI-2-Dev 实测中，16 步采样共 1,163.4 秒，其中第一步 338.4 秒。每 250 毫秒采集一次显存用量，单卡最高 59.59 GiB。主机内存和权重读取速度会影响耗时。
 
+### 8 卡和 16 卡常驻推理
+
+常驻入口为每个进程加载一次模型，使用目标尺寸预热一轮，随后串行处理文生音视频请求。两种配置均使用 BF16、16 步 Euler、TurboVAE 和立体声音频。写入 MP4 前裁掉解码器多出的尾帧和音频，输出 1280×720、25 fps、125 帧、5 秒。
+
+在 DTK 环境下用以下命令测单机 8 卡。每次基准测试使用新的输出目录。
+
+```bash
+export MODEL_PATH=/path/to/MAGI-2-Dev
+export OUTPUT_DIR=/path/to/new-run
+bash scripts/magi2/server/start_hygon_resident.sh --benchmark
+```
+
+双机时，两台主机都设置上面的路径变量，使用相同代码、权重和可互通的 RCCL 网络。将 `node0` 换为第一台机器可达的地址。第一台设 `NODE_RANK=0`，第二台设 `NODE_RANK=1`，分别运行以下命令。按网络环境设置 `NCCL_SOCKET_IFNAME`、`NCCL_IB_HCA` 和 RDMA 插件。
+
+```bash
+export NNODES=2 MASTER_ADDR=node0 MASTER_PORT=29500
+export NODE_RANK=0
+bash scripts/magi2/server/start_hygon_resident.sh --benchmark
+```
+
+去掉两端的 `--benchmark` 即进入常驻队列模式。仅全局 rank 0 读写输出目录。等 `status.json` 显示 `ready` 后，将请求原子改名到 `pending/`。文件名使用唯一标识符，队列按字典序读取。处理中后缀为 `.running`，格式错误的请求改为 `.rejected`。创建 `STOP` 会在当前请求完成后停止服务，保留未处理请求。
+
+```bash
+cd "$OUTPUT_DIR"
+cat status.json
+printf '%s\n' '{"prompt":"A blue train moves through a green valley, soft wheel sounds.","seed":44}' >pending/train_01.tmp
+mv pending/train_01.tmp pending/train_01.json
+# 等待输出目录中出现 train_01.json 和 train_01.mp4 后再停机
+touch STOP
+```
+
+基准模式依次生成海边金毛、玩具车和火车三个样片后退出。各请求使用不同提示词，均未命中容量为 8 的纯文本缓存。每条 JSON 记录最慢进程的 16 步采样时间、含编码和写文件的端到端时间，以及各卡的 PyTorch 峰值分配和预留字节数。加载和预热时间单独排除。
+
+8 卡使用 SP8/EP8 和 10 个常驻块，16 卡使用 SP16/EP16 和 14 个常驻块。双机的 `parallel.hygon_all_to_all=hybrid` 按消息大小选择分层交换，设为 `flat` 可使用标准全局交换。主机每节点配备 1 TiB 内存，测试时允许锁页。请检查日志中的 `HIP registered`。主机内存不足或注册失败时，未注册的专家权重使用普通内存。设 `MAGI2_FUSED_ACT=0` 可关闭专家融合激活。
+
+#### 常驻服务实测
+
+MAGI-2-Dev，1280×720，25 fps，5 秒，16 步。每组预热后向常驻队列提交上面三个样例。首条仍有首次执行开销，稳定值取第 2、3 条均值。
+
+| 配置 | 首条 | 第 2 条 | 第 3 条 | 稳定端到端 | 稳定采样 | 单卡峰值分配 / 预留 | 单卡显存采样峰值 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 8 卡 | 590.2 s | 458.8 s | 448.6 s | 453.7 s | 441.5 s | 52.75 / 60.12 GiB | 63.39 GiB |
+| 16 卡 | 370.0 s | 367.4 s | 366.8 s | 367.1 s | 357.3 s | 49.49 / 60.45 GiB | 61.68 GiB |
+
+表中显存取后两条请求内所有卡的最大值。分配和预留由 PyTorch 记录，整卡用量由 `hy-smi` 每约 0.7 秒采样一次。额外的 50 毫秒设备采样在 16 卡第三条解码时捕获到 63.07 GiB。两组都应按接近 64 GiB 预留空间。此次双机耗时下降 19.1%，每条占用的卡分钟数增加 61.8%。样本量有限，实际耗时受网络和主机内存影响。
+
 ## 选择配置
 
 将脚本中的 `--config_json` 改为与显卡和权重匹配的配置。用 `--seconds` 设置时长，`--resolution` 选择 540p 或 720p，`--fps` 选择 12.5 或 25。
@@ -60,7 +106,7 @@ ffmpeg -i save_results/bw1000.mp4 -map 0:v:0 -map 0:a:0 \
 | GPU | 配置 |
 | --- | --- |
 | H100 80 GB | [BF16](../../configs/magi2/h100/magi2_h100_8gpu_sp8_ep8_offload.json) · [FP8](../../configs/magi2/h100/magi2_h100_8gpu_sp8_ep8_fp8_offload.json) · [FP8 + Sage2](../../configs/magi2/h100/magi2_h100_8gpu_sp8_ep8_fp8_sage_attn2_triton.json) · [FP8 + 稀疏 Sage2](../../configs/magi2/h100/magi2_h100_8gpu_sp8_ep8_fp8_sage_attn2_sparse.json) |
-| 海光 BW1000 64 GiB | [BF16，8 卡](../../configs/magi2/hygon_dcu/magi2_bw1000_8gpu_sp8_ep8_bf16.json) |
+| 海光 BW1000 64 GiB | [BF16，8 卡](../../configs/magi2/hygon_dcu/magi2_bw1000_8gpu_sp8_ep8_bf16.json) · [8 卡常驻](../../configs/magi2/hygon_dcu/magi2_bw1000_8gpu_resident.json) · [16 卡常驻](../../configs/magi2/hygon_dcu/magi2_bw1000_16gpu_resident.json) |
 | RTX 5090 32 GB | [BF16](../../configs/magi2/5090/magi2_5090_8gpu_sp8_ep8_bf16.json) · [FP8](../../configs/magi2/5090/magi2_5090_8gpu_sp8_ep8_fp8.json) · [NVFP4](../../configs/magi2/5090/magi2_5090_8gpu_sp8_ep8_nvfp4.json) |
 | 单卡 240 GB | [BF16 全常驻](../../configs/magi2/magi2_8gpu_sp8_ep8.json) |
 

@@ -7,6 +7,7 @@ import base64
 import io
 import math
 import os
+import time
 from contextlib import suppress
 
 import torch
@@ -125,6 +126,7 @@ class Magi2Runner(Magi2BaseRunner):
             cpu_offload=bool(self.config.get("text_encoder_cpu_offload", True)),
             quant_scheme=self.config.get("text_encoder_quant_scheme"),
             pin_cpu_weights=self.config.get("pin_cpu_weights", True),
+            text_cache_size=int(self.config.get("magi2_text_cache_size", 0)),
         )
 
         vae_offload = bool(self.config.get("vae_cpu_offload", True))
@@ -316,6 +318,10 @@ class Magi2Runner(Magi2BaseRunner):
         )
 
         # 3. Euler denoising loop (no CFG, dual video/audio shifts, clean first-frame hold).
+        measure_dit = self.config.get("magi2_measure_dit", False)
+        if measure_dit:
+            torch.get_device_module(self.device).synchronize()
+            dit_start = time.perf_counter()
         with ProfilingContext4DebugL2("Run DiT"):
             for step_idx in range(steps):
                 with ProfilingContext4DebugL1(
@@ -346,6 +352,9 @@ class Magi2Runner(Magi2BaseRunner):
 
                     with ProfilingContext4DebugL1("step_post"):
                         self.scheduler.step(step_idx, pred_v, pred_a)
+        if measure_dit:
+            torch.get_device_module(self.device).synchronize()
+            self.last_dit_seconds = time.perf_counter() - dit_start
         del seq
         clear_magi2_runtime_caches()
 
@@ -391,6 +400,8 @@ class Magi2Runner(Magi2BaseRunner):
         cfg_sec = float(get_input_value(self.config, "seconds", full_sec))
         cfg_ar = str(get_input_value(self.config, "aspect_ratio", default_ar))
         cfg_size = tuple(int(v) for v in get_input_value(self.config, "size", []))
+        if self.config.get("magi2_warmup_request_shape", False):
+            return [(cfg_sec, cfg_ar, cfg_size)]
         round1_ar = default_ar if (cfg_ar == short_ar and not cfg_size) else short_ar
         # Cover the same number of video frames on all eight parallel TurboVAE ranks at either rate.
         if self.config.get("vae_decode_parallel", True) and get_input_value(self.config, "video_decoder", "turbo") == "turbo":

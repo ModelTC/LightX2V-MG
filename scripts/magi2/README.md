@@ -53,6 +53,52 @@ ffmpeg -i save_results/bw1000.mp4 -map 0:v:0 -map 0:a:0 \
 
 On one MAGI-2-Dev run, the 16 sampling steps took 1,163.4 s including 338.4 s for the first step. Peak device memory was 59.59 GiB on the busiest card, sampled every 250 ms. Host memory and checkpoint I/O affect these timings.
 
+### Resident inference on 8 or 16 DCUs
+
+Each rank loads one model, warms up at the requested shape and serves T2AV requests sequentially. Both presets use BF16, 16 Euler steps, TurboVAE and stereo audio. The writer trims decoder padding before muxing to produce exactly 125 frames at 1280×720, 25 fps and 5 seconds.
+
+For a single 8-DCU node, run the following in the DTK environment. Use a fresh output directory for each benchmark.
+
+```bash
+export MODEL_PATH=/path/to/MAGI-2-Dev
+export OUTPUT_DIR=/path/to/new-run
+bash scripts/magi2/server/start_hygon_resident.sh --benchmark
+```
+
+For two nodes, set the same path variables on both hosts. Use matching code and checkpoints and configure RCCL connectivity. Replace `node0` with the reachable address of the first host. Run the following on each host with `NODE_RANK=0` on the first and `NODE_RANK=1` on the second. Set `NCCL_SOCKET_IFNAME`, `NCCL_IB_HCA` and the RDMA plugin for your fabric.
+
+```bash
+export NNODES=2 MASTER_ADDR=node0 MASTER_PORT=29500
+export NODE_RANK=0
+bash scripts/magi2/server/start_hygon_resident.sh --benchmark
+```
+
+Omit `--benchmark` on every host to serve a local queue. Only global rank zero accesses the output directory. Wait for `ready` in `status.json`, then atomically rename a request into `pending/`. Use unique identifiers for filenames. The worker takes jobs in lexical order, marks active jobs with `.running` and invalid requests with `.rejected`. Creating `STOP` stops the service after the current request and leaves pending jobs in place.
+
+```bash
+cd "$OUTPUT_DIR"
+cat status.json
+printf '%s\n' '{"prompt":"A blue train moves through a green valley, soft wheel sounds.","seed":44}' >pending/train_01.tmp
+mv pending/train_01.tmp pending/train_01.json
+# After train_01.json and train_01.mp4 appear in OUTPUT_DIR
+touch STOP
+```
+
+The benchmark exits after the shoreline, toy car and train samples. Distinct prompts avoid hits in the eight-entry text-only cache. Each JSON reports the slowest rank's 16-step denoising and end-to-end times including encoding and MP4 output, plus peak PyTorch allocated and reserved bytes per rank. Loading and warmup are excluded.
+
+The 8-DCU preset uses SP8/EP8 with 10 resident blocks. The 16-DCU preset uses SP16/EP16 with 14 resident blocks. The latter selects hierarchical transfers by message size with `parallel.hygon_all_to_all=hybrid`. Set it to `flat` for standard global exchanges. The tested hosts had 1 TiB of RAM each with page locking enabled. Check the `HIP registered` log lines. If memory is tight or registration fails, remaining experts use pageable memory. Set `MAGI2_FUSED_ACT=0` to disable fused expert activation.
+
+#### Resident measurements
+
+MAGI-2-Dev at 1280×720, 25 fps, 5 seconds and 16 steps. We submitted the three benchmark prompts through the resident queue after warmup. The first request still incurred setup costs. Steady times average requests 2 and 3.
+
+| Setup | First | Second | Third | Steady end-to-end | Steady denoising | Peak allocated / reserved per DCU | Sampled peak per DCU |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 8 DCUs | 590.2 s | 458.8 s | 448.6 s | 453.7 s | 441.5 s | 52.75 / 60.12 GiB | 63.39 GiB |
+| 16 DCUs | 370.0 s | 367.4 s | 366.8 s | 367.1 s | 357.3 s | 49.49 / 60.45 GiB | 61.68 GiB |
+
+Memory figures are the maximum over all devices during requests 2 and 3. PyTorch records allocations and reservations. We sampled total device usage with `hy-smi` about every 0.7 s. Additional 50 ms sampling caught a brief 63.07 GiB peak during decode on the third 16-DCU request. Budget close to 64 GiB per DCU for either preset. Two nodes reduced latency by 19.1% and used 61.8% more device-minutes per clip in this small sample. Network and host memory affect the results.
+
 ## Presets
 
 Set `--config_json` to the preset matching your GPU and weights. Adjust duration with `--seconds`, resolution with `--resolution` (540p or 720p) and frame rate with `--fps` (12.5 or 25).
@@ -60,7 +106,7 @@ Set `--config_json` to the preset matching your GPU and weights. Adjust duration
 | GPU | Configuration |
 | --- | --- |
 | H100 80 GB | [BF16](../../configs/magi2/h100/magi2_h100_8gpu_sp8_ep8_offload.json) · [FP8](../../configs/magi2/h100/magi2_h100_8gpu_sp8_ep8_fp8_offload.json) · [FP8 + Sage2](../../configs/magi2/h100/magi2_h100_8gpu_sp8_ep8_fp8_sage_attn2_triton.json) · [FP8 + Sparse Sage2](../../configs/magi2/h100/magi2_h100_8gpu_sp8_ep8_fp8_sage_attn2_sparse.json) |
-| Hygon BW1000 64 GiB | [BF16, 8 DCUs](../../configs/magi2/hygon_dcu/magi2_bw1000_8gpu_sp8_ep8_bf16.json) |
+| Hygon BW1000 64 GiB | [BF16, 8 DCUs](../../configs/magi2/hygon_dcu/magi2_bw1000_8gpu_sp8_ep8_bf16.json) · [8 DCUs resident](../../configs/magi2/hygon_dcu/magi2_bw1000_8gpu_resident.json) · [16 DCUs resident](../../configs/magi2/hygon_dcu/magi2_bw1000_16gpu_resident.json) |
 | RTX 5090 32 GB | [BF16](../../configs/magi2/5090/magi2_5090_8gpu_sp8_ep8_bf16.json) · [FP8](../../configs/magi2/5090/magi2_5090_8gpu_sp8_ep8_fp8.json) · [NVFP4](../../configs/magi2/5090/magi2_5090_8gpu_sp8_ep8_nvfp4.json) |
 | 240 GB per GPU | [BF16 fully resident](../../configs/magi2/magi2_8gpu_sp8_ep8.json) |
 

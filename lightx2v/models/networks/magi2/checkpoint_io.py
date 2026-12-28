@@ -8,7 +8,7 @@ import os
 import re
 import time
 from collections import defaultdict
-from collections.abc import MutableMapping
+from collections.abc import Callable, MutableMapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, fields
 from typing import Any, Iterator
@@ -488,10 +488,14 @@ def _interleave_grouped_gate_up(w: torch.Tensor, *, num_modality: int) -> torch.
     return w.view(num_modality, 2, inter, in_dim).transpose(1, 2).reshape(total_out, in_dim).contiguous()
 
 
-def _interleave_expert_gate_up(w: torch.Tensor) -> torch.Tensor:
+def _interleave_expert_gate_up(w: torch.Tensor, materialize: Callable[[torch.Tensor], torch.Tensor] | None = None) -> torch.Tensor:
     le, two_inter, d = w.shape
     inter = two_inter // 2
-    return w.view(le, 2, inter, d).transpose(1, 2).reshape(le, two_inter, d).contiguous()
+    grouped = w.view(le, 2, inter, d).transpose(1, 2)
+    # Copy the strided EP slice straight into its final host layout without a second W13 allocation.
+    if materialize is not None:
+        return materialize(grouped).view(le, two_inter, d)
+    return grouped.reshape(le, two_inter, d).contiguous()
 
 
 def _fuse_preview_w13(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
@@ -564,6 +568,7 @@ def stream_magi2_units(
     adapters_on_device: bool | None,
     pin_cpu: bool = True,
     pin_expert_down_blocks: int = 0,
+    materialize_expert: Callable[[torch.Tensor], torch.Tensor] | None = None,
     max_workers: int = 8,
 ) -> Iterator[tuple[str, dict[str, torch.Tensor] | _UnpinnedCPUWeightMap]]:
     """Stream checkpoint unit-by-unit (pre_adapter, blocks.0..N-1, post_adapter) for WeightModule.load()."""
@@ -650,6 +655,7 @@ def stream_magi2_units(
                         if f"{name}_scale" not in raw and f"{name}_scale" not in unit_dict:
                             raise ValueError(f"Missing quantization scales for {name}")
                         dtype = tensor.dtype
+                    cache = materialize_expert if unit_device.type == "cpu" and name == weight_key and dtype == torch.bfloat16 else None
                     if name.endswith(".attention.attn.sinks") and tensor.ndim == 1:
                         tensor = tensor.unsqueeze(0)
                     elif weight_key.endswith(".mlp.up_gate_proj.weight"):
@@ -660,9 +666,12 @@ def stream_magi2_units(
                     elif weight_key.endswith(".mlp.modality_specific_shared_expert_fc1.weight"):
                         tensor = _interleave_grouped_gate_up(tensor, num_modality=num_modality)
                     elif weight_key.endswith(".moe_mlp.experts.w13_weight"):
-                        tensor = _interleave_expert_gate_up(tensor)
-                    elif block_idx in pinned_down and name.endswith(".moe_mlp.experts.w2") and unit_device.type == "cpu":
-                        tensor = tensor.pin_memory()
+                        tensor = _interleave_expert_gate_up(tensor, cache)
+                    elif name.endswith(".moe_mlp.experts.w2"):
+                        if cache is not None:
+                            tensor = cache(tensor)
+                        elif block_idx in pinned_down and unit_device.type == "cpu":
+                            tensor = tensor.pin_memory()
                 else:
                     if is_preview_rms_norm_key(name):
                         tensor = tensor.to(dtype=dtype) + 1.0

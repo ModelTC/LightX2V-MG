@@ -22,7 +22,7 @@ from lightx2v.models.networks.magi2.checkpoint_io import (
 from lightx2v.models.networks.magi2.kernels import clear_magi2_runtime_caches
 from lightx2v.models.networks.magi2.weights.common import expand_modality_weights
 from lightx2v.utils.memory import maybe_empty_cache
-from lightx2v_platform.base.global_var import AI_DEVICE
+from lightx2v_platform.base.global_var import AI_DEVICE, PLATFORM
 
 torch_device_module = getattr(torch, AI_DEVICE)
 
@@ -139,8 +139,31 @@ class Magi2BaseModel(BaseTransformerModel):
         self._plan_residency(initially_on_cpu=initially_on_cpu)
 
         self._init_infer_class()
-        self._init_weights(weight_dict=weight_dict)
-        self._init_infer()
+        self._expert_cache = None
+        try:
+            self._init_weights(weight_dict=weight_dict)
+            self._init_infer()
+        except BaseException:
+            if self._expert_cache is not None:
+                self._expert_cache.close()
+            raise
+
+    def _init_expert_cache(self) -> None:
+        if not self.config.get("magi2_hygon_pin_experts", False):
+            return
+        if PLATFORM != "hygon_dcu" or self._loader_mode != "official" or self.dit_quantized or self.param_dtype != torch.bfloat16:
+            raise ValueError("magi2_hygon_pin_experts requires official BF16 MAGI-2 on Hygon DCU")
+        if not self.cpu_offload or self.offload_granularity != "block" or self.pin_cpu_weights or self.config.get("pin_expert_down_blocks", 0):
+            raise ValueError("magi2_hygon_pin_experts requires block offload with pin_cpu_weights=false and pin_expert_down_blocks=0")
+
+        from lightx2v_platform.ops.offload.hygon_dcu import HygonHostCache
+
+        arch = self.arch_config
+        streamed = len(set(arch.moe_layers) - self.resident_block_indices)
+        # W13 and W2 contain three BF16 projections per local expert.
+        expert_width = arch.split_merge_dim // arch.moe_num_heads
+        rank_bytes = streamed * self.shard.local_num_heads * arch.moe_num_experts * expert_width * arch.moe_expert_intermediate_size * 3 * 2
+        self._expert_cache = HygonHostCache(self.device, rank_bytes)
 
     def _validate_contiguous_config(self, lora_path) -> None:
         from lightx2v.common.offload.block_loader import validate_contiguous_config
@@ -310,6 +333,7 @@ class Magi2BaseModel(BaseTransformerModel):
         plan.load(block, unit_dict)
 
     def _load_from_checkpoint_streaming(self) -> None:
+        self._init_expert_cache()
         load_device = self.device if (not self._initially_on_cpu or self._use_hybrid) else torch.device("cpu")
         mm_template = self.transformer_weights.mm_offload_indices[0] if self.transformer_weights.mm_offload_indices else None
         main_template = self.transformer_weights.main_offload_indices[0] if self.transformer_weights.main_offload_indices else None
@@ -333,6 +357,7 @@ class Magi2BaseModel(BaseTransformerModel):
             adapters_on_device=self.adapters_on_device if self._use_hybrid else None,
             pin_cpu=self.pin_cpu_weights,
             pin_expert_down_blocks=self.config.get("pin_expert_down_blocks", 0),
+            materialize_expert=self._expert_cache.materialize if self._expert_cache is not None else None,
             max_workers=int(self.config.get("load_workers", 8)),
         ):
             if uname == "pre_adapter":
@@ -368,6 +393,9 @@ class Magi2BaseModel(BaseTransformerModel):
                             self.transformer_weights.offload_main_block_cuda_buffers.load(unit_dict)
                     self.transformer_weights.blocks[block_idx].load(unit_dict)
             del unit_dict
+
+        if self._expert_cache is not None:
+            logger.info(f"[magi2] EP rank {self.shard.ep_rank}: HIP registered {self._expert_cache.registered_bytes / 2**30:.2f} GiB of streamed experts")
 
         if self.cpu_offload_block_contiguous:
             if mm_offload_set and "mm" not in family_layouts:
@@ -440,6 +468,8 @@ class Magi2BaseModel(BaseTransformerModel):
         clear_magi2_runtime_caches()
         if self.transformer_infer is not None:
             self.transformer_infer.close()
+        if self._expert_cache is not None:
+            self._expert_cache.close()
         self.close_numa_cpu_weights()
         self.close_shared_cpu_weights()
 
