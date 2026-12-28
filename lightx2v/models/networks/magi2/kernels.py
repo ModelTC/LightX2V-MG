@@ -1055,6 +1055,13 @@ def _ranked_projections(a, a_scale, w13, w13_scale, w2, w2_scale, blk_e, npp, y,
     )
 
 
+def _swiglu7_interleaved_torch(x: torch.Tensor) -> torch.Tensor:
+    xf = x.float()
+    gate = xf[..., ::2].clamp(max=SWIGLU7_LIMIT)
+    up = xf[..., 1::2].clamp(min=-SWIGLU7_LIMIT, max=SWIGLU7_LIMIT)
+    return (gate * torch.sigmoid(SWIGLU7_ALPHA * gate) * (up + 1.0)).to(x.dtype)
+
+
 def _mh_moe_torch_fallback(
     tokens: torch.Tensor,
     gate: torch.Tensor,
@@ -1093,19 +1100,21 @@ def _mh_moe_torch_fallback(
         counts = torch.bincount(sorted_ids, minlength=num_experts).tolist()
         tok_idx = order // top_k
         gathered = h_tok.index_select(0, tok_idx).bfloat16()
-        splits = torch.split(gathered, counts, dim=0)
-        res_chunks = []
-        for e_idx, chunk in enumerate(splits):
-            if chunk.shape[0] == 0:
-                res_chunks.append(chunk)
-                continue
-            gu = F.linear(chunk, w13_h[e_idx].bfloat16()).float()
-            g, u = gu[..., ::2], gu[..., 1::2]
-            g = g.clamp(max=SWIGLU7_LIMIT)
-            u = u.clamp(min=-SWIGLU7_LIMIT, max=SWIGLU7_LIMIT)
-            act = (g * torch.sigmoid(SWIGLU7_ALPHA * g) * (u + 1.0)).bfloat16()
-            res_chunks.append(F.linear(act, w2_h[e_idx].bfloat16()))
-        y_sorted = torch.cat(res_chunks, dim=0)
+        if os.getenv("PLATFORM") == "hygon_dcu" and w13.dtype == w2.dtype == torch.bfloat16:
+            from lightx2v_platform.ops.moe.hygon_dcu.magi2 import batched_experts
+
+            y_sorted = batched_experts(gathered, sorted_ids, counts, w13_h, w2_h, _swiglu7_interleaved_torch)
+        else:
+            splits = torch.split(gathered, counts, dim=0)
+            res_chunks = []
+            for e_idx, chunk in enumerate(splits):
+                if chunk.shape[0] == 0:
+                    res_chunks.append(chunk)
+                    continue
+                gu = F.linear(chunk, w13_h[e_idx].bfloat16())
+                act = _swiglu7_interleaved_torch(gu)
+                res_chunks.append(F.linear(act, w2_h[e_idx].bfloat16()))
+            y_sorted = torch.cat(res_chunks, dim=0)
         y_orig = torch.empty_like(y_sorted)
         y_orig[order] = y_sorted
         y_orig = y_orig.view(num_tokens, top_k, head_dim).float() * h_w.unsqueeze(-1)
@@ -2496,10 +2505,13 @@ def _gate_received(recv_buf, gate):
 
 
 @lru_cache(maxsize=1)
-def _warn_fa3_fallback():
+def _warn_fa_fallback(attn_type):
     if is_main_process():
-        reason = "flash_attn_interface is unavailable" if not _HAS_FA3_INTERFACE else "FlashAttention 3 requires a Hopper GPU"
-        logger.warning("[magi2] {}. Using the PyTorch reference attention instead of flash_attn3. Long sequences can be extremely slow.", reason)
+        if attn_type == "flash_attn_hygon_dcu":
+            reason = "Hygon FlashAttention with FP32 LSE is unavailable"
+        else:
+            reason = "flash_attn_interface is unavailable" if not _HAS_FA3_INTERFACE else "FlashAttention 3 requires a Hopper GPU"
+        logger.warning("[magi2] {}. Using the PyTorch reference attention instead of {}. Long sequences can be extremely slow.", reason, attn_type)
 
 
 def _run_fa_with_sinks(
@@ -2509,13 +2521,19 @@ def _run_fa_with_sinks(
     sinks_local: torch.Tensor | None,
     used_tokens: int,
     softmax_scale: float,
+    attn_type: str,
 ) -> torch.Tensor:
     total_tokens, num_heads, head_dim = q.shape
     used = used_tokens if 0 < used_tokens <= total_tokens else total_tokens
     if used <= 0:
         return q.new_zeros(total_tokens, num_heads, head_dim)
 
-    if _HAS_FA3_INTERFACE and q.is_cuda and torch.cuda.get_device_capability(q.device)[0] == 9:
+    result = None
+    if attn_type == "flash_attn_hygon_dcu":
+        from lightx2v_platform.registry_factory import PLATFORM_ATTN_WEIGHT_REGISTER
+
+        result = PLATFORM_ATTN_WEIGHT_REGISTER[attn_type].apply_with_lse(q[:used], k[:used], v[:used], softmax_scale)
+    elif _HAS_FA3_INTERFACE and q.is_cuda and torch.cuda.get_device_capability(q.device)[0] == 9:
         out_raw, lse, *_ = _fa3_func(
             q[None, :used],
             k[None, :used],
@@ -2524,10 +2542,13 @@ def _run_fa_with_sinks(
             causal=False,
             return_attn_probs=True,
         )
-        out_raw = out_raw[0]
+        result = out_raw[0], lse[0].transpose(0, 1)
+
+    if result is not None:
+        out_raw, lse_t = result
+        out_raw = out_raw.view(used, num_heads, head_dim)
         if sinks_local is not None:
             # A virtual key with logit sink and zero value scales the live attention.
-            lse_t = lse[0].transpose(0, 1)
             scale = torch.sigmoid(lse_t.float() - sinks_local.float().unsqueeze(0)).unsqueeze(-1)
             out_raw = (out_raw.float() * scale).to(q.dtype)
         if used < total_tokens:
@@ -2536,7 +2557,7 @@ def _run_fa_with_sinks(
             return full
         return out_raw
 
-    _warn_fa3_fallback()
+    _warn_fa_fallback(attn_type)
     out = q.new_zeros(total_tokens, num_heads, head_dim)
     repeat = num_heads // k.shape[1]
     k_seg = k[:used].repeat_interleave(repeat, dim=1) if repeat > 1 else k[:used]
@@ -2712,8 +2733,8 @@ def magi2_sink_attn_qkv_op(
             send = _pack_sp_heads(qkv.contiguous(), q_norm_w, k_norm_w, rope, modality_ids, num_modality, num_q, num_kv, head_dim, eps, peers)
             return _pipelined_sp_attention(send, gate, sinks_arg, used_tokens, softmax_scale, sp_group, seq_p_quant_scheme, sp_head_chunk, scale_candidates)
     q, k, v = _fused_qknorm_rope_sp_prep(qkv, q_norm_w, k_norm_w, rope, modality_ids, num_modality, num_q, num_kv, head_dim, eps, sp_group, seq_p_quant_scheme)
-    if attn_type == "flash_attn3":
-        out = _run_fa_with_sinks(q, k, v, sinks_arg, used_tokens, softmax_scale)
+    if attn_type in ("flash_attn3", "flash_attn_hygon_dcu"):
+        out = _run_fa_with_sinks(q, k, v, sinks_arg, used_tokens, softmax_scale, attn_type)
     elif attn_type in ("sage_attn2", "sage_attn2_triton"):
         out = _run_sage_with_sinks(q, k, v, sinks_arg, used_tokens, softmax_scale, sp_group, use_triton=attn_type == "sage_attn2_triton", load_balance=sage2_load_balance)
     elif attn_type == "sage_attn2_sparse":

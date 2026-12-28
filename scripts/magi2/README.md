@@ -2,7 +2,7 @@
 
 [English](README.md) | [简体中文](README_zh.md)
 
-Run from the LightX2V repository root with 8 GPUs, PyTorch 2.11+ and Triton 3.6+. Tested with Transformers 5.17.0 and 5.27.1.
+For NVIDIA, run from the LightX2V repository root with 8 GPUs, PyTorch 2.11+ and Triton 3.6+. Tested with Transformers 5.17.0 and 5.27.1.
 
 ## Download weights
 
@@ -27,6 +27,28 @@ bash scripts/magi2/server/start_server_8gpu.sh # HTTP server
 
 For the HTTP server, try the [text](server/post_magi2_t2av.py) or [image](server/post_magi2_i2av.py) client in another terminal.
 
+## Hygon BW1000
+
+For single-node BF16 T2AV, use eight 64 GiB DCUs and the checkpoint layout above. The example uses the same golden retriever prompt and seed (42) as the NVIDIA launcher, with a 5-second request at 1280×720, 25 fps and 16 Euler steps.
+
+```bash
+MODEL_PATH=/path/to/MAGI-2-Dev OUTPUT=save_results/bw1000.mp4 \
+  bash scripts/magi2/run_magi2_t2av_hygon_8gpu.sh
+```
+
+Use the DTK image's PyTorch, Triton and FlashAttention builds. The test environment used DTK 26.04, PyTorch 2.9.0, Triton 3.3.0, FlashAttention 2.6.1, Transformers 5.17.0 and PyAV 16.1.0. Install `pillow-heif` for the image loader. The preset uses SP8/EP8, keeps ten DiT blocks resident and streams the remaining blocks from pageable host memory. The test node had 1 TiB of RAM. Leave enough free memory for the text encoder and checkpoint loading.
+
+The native decoder rounds up to the next temporal window. For an exact 5-second deliverable, trim the output to 125 frames and 220,500 audio samples per channel.
+
+```bash
+ffmpeg -i save_results/bw1000.mp4 -map 0:v:0 -map 0:a:0 \
+  -vf trim=end_frame=125 -af atrim=end_sample=220500 -t 5 \
+  -c:v libx264 -crf 12 -preset fast -bf 0 -pix_fmt yuv420p \
+  -c:a aac -b:a 192k -movflags +faststart save_results/bw1000_5s.mp4
+```
+
+On one MAGI-2-Dev run, the 16 sampling steps took 1,176.8 s including 302.2 s for the first step. Peak device memory was 58.76 GiB on the busiest card, sampled every 250 ms. Host memory and checkpoint I/O affect these timings.
+
 ## Presets
 
 Set `--config_json` to the preset matching your GPU and weights. Adjust duration with `--seconds`, resolution with `--resolution` (540p or 720p) and frame rate with `--fps` (12.5 or 25).
@@ -34,6 +56,7 @@ Set `--config_json` to the preset matching your GPU and weights. Adjust duration
 | GPU | Configuration |
 | --- | --- |
 | H100 80 GB | [BF16](../../configs/magi2/h100/magi2_h100_8gpu_sp8_ep8_offload.json) · [FP8](../../configs/magi2/h100/magi2_h100_8gpu_sp8_ep8_fp8_offload.json) · [FP8 + Sage2](../../configs/magi2/h100/magi2_h100_8gpu_sp8_ep8_fp8_sage_attn2_triton.json) · [FP8 + Sparse Sage2](../../configs/magi2/h100/magi2_h100_8gpu_sp8_ep8_fp8_sage_attn2_sparse.json) |
+| Hygon BW1000 64 GiB | [BF16, 8 DCUs](../../configs/magi2/hygon_dcu/magi2_bw1000_8gpu_sp8_ep8_bf16.json) |
 | RTX 5090 32 GB | [BF16](../../configs/magi2/5090/magi2_5090_8gpu_sp8_ep8_bf16.json) · [FP8](../../configs/magi2/5090/magi2_5090_8gpu_sp8_ep8_fp8.json) · [NVFP4](../../configs/magi2/5090/magi2_5090_8gpu_sp8_ep8_nvfp4.json) |
 | 240 GB per GPU | [BF16 fully resident](../../configs/magi2/magi2_8gpu_sp8_ep8.json) |
 

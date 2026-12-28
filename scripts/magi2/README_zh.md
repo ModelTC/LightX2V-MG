@@ -2,7 +2,7 @@
 
 [English](README.md) | [简体中文](README_zh.md)
 
-使用 8 张 GPU，需 PyTorch 2.11+ 和 Triton 3.6+。已验证 Transformers 5.17.0 和 5.27.1。以下命令在仓库根目录执行。
+NVIDIA 环境使用 8 张 GPU，需 PyTorch 2.11+ 和 Triton 3.6+。已验证 Transformers 5.17.0 和 5.27.1。以下命令在仓库根目录执行。
 
 ## 下载权重
 
@@ -27,6 +27,28 @@ bash scripts/magi2/server/start_server_8gpu.sh # HTTP 服务
 
 启动 HTTP 服务后，可在另一终端运行[文生音视频](server/post_magi2_t2av.py)或[图生音视频](server/post_magi2_i2av.py)示例。
 
+## 海光 BW1000
+
+单机 8 张 64 GiB DCU，使用上面的权重目录结构。文生音视频示例沿用 NVIDIA 脚本的金毛犬海边奔跑提示词和种子 42，设置为 5 秒、1280×720、25 fps、16 步 Euler 采样。
+
+```bash
+MODEL_PATH=/path/to/MAGI-2-Dev OUTPUT=save_results/bw1000.mp4 \
+  bash scripts/magi2/run_magi2_t2av_hygon_8gpu.sh
+```
+
+保留 DTK 镜像配套的 PyTorch、Triton 和 FlashAttention。测试环境使用 DTK 26.04、PyTorch 2.9.0、Triton 3.3.0、FlashAttention 2.6.1、Transformers 5.17.0 和 PyAV 16.1.0。图像加载模块还需要 `pillow-heif`。配置采用 SP8/EP8，10 个 DiT 块常驻显存，其余块从普通主机内存分批加载。测试节点配有 1 TiB 主机内存，请为文本编码器和权重加载预留空间。
+
+原生解码器会按时间窗口向上取整。如需精确 5 秒，请将输出裁至 125 帧，每声道保留 220,500 个音频采样点。
+
+```bash
+ffmpeg -i save_results/bw1000.mp4 -map 0:v:0 -map 0:a:0 \
+  -vf trim=end_frame=125 -af atrim=end_sample=220500 -t 5 \
+  -c:v libx264 -crf 12 -preset fast -bf 0 -pix_fmt yuv420p \
+  -c:a aac -b:a 192k -movflags +faststart save_results/bw1000_5s.mp4
+```
+
+一次 MAGI-2-Dev 实测中，16 步采样共 1,176.8 秒，其中第一步 302.2 秒。每 250 毫秒采集一次显存用量，单卡最高 58.76 GiB。主机内存和权重读取速度会影响耗时。
+
 ## 选择配置
 
 将脚本中的 `--config_json` 改为与显卡和权重匹配的配置。用 `--seconds` 设置时长，`--resolution` 选择 540p 或 720p，`--fps` 选择 12.5 或 25。
@@ -34,6 +56,7 @@ bash scripts/magi2/server/start_server_8gpu.sh # HTTP 服务
 | GPU | 配置 |
 | --- | --- |
 | H100 80 GB | [BF16](../../configs/magi2/h100/magi2_h100_8gpu_sp8_ep8_offload.json) · [FP8](../../configs/magi2/h100/magi2_h100_8gpu_sp8_ep8_fp8_offload.json) · [FP8 + Sage2](../../configs/magi2/h100/magi2_h100_8gpu_sp8_ep8_fp8_sage_attn2_triton.json) · [FP8 + 稀疏 Sage2](../../configs/magi2/h100/magi2_h100_8gpu_sp8_ep8_fp8_sage_attn2_sparse.json) |
+| 海光 BW1000 64 GiB | [BF16，8 卡](../../configs/magi2/hygon_dcu/magi2_bw1000_8gpu_sp8_ep8_bf16.json) |
 | RTX 5090 32 GB | [BF16](../../configs/magi2/5090/magi2_5090_8gpu_sp8_ep8_bf16.json) · [FP8](../../configs/magi2/5090/magi2_5090_8gpu_sp8_ep8_fp8.json) · [NVFP4](../../configs/magi2/5090/magi2_5090_8gpu_sp8_ep8_nvfp4.json) |
 | 单卡 240 GB | [BF16 全常驻](../../configs/magi2/magi2_8gpu_sp8_ep8.json) |
 
