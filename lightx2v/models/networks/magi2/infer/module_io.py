@@ -7,7 +7,6 @@ from dataclasses import dataclass
 
 import torch
 
-from lightx2v.models.networks.magi2.magi2_packing import ModalityOrder
 from lightx2v.models.networks.magi2.packing import SpShardPlan
 
 
@@ -15,7 +14,7 @@ from lightx2v.models.networks.magi2.packing import SpShardPlan
 class Magi2PreInferOut:
     streams: torch.Tensor
     rope: torch.Tensor
-    modality_ids: torch.Tensor | ModalityOrder
+    modality_ids: torch.Tensor
     used_tokens: int
     sparse_blocks: torch.Tensor | None = None
 

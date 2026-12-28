@@ -14,6 +14,6 @@ mkdir -p "$lightx2v_path/save_results"
 torchrun --standalone --nproc_per_node=8 -m lightx2v.infer \
   --model_cls magi2 --task t2av \
   --model_path "$model_path" \
-  --config_json "${MAGI2_CONFIG:-$lightx2v_path/configs/platforms/mlu/magi2_8gpu.json}" \
+  --config_json "${MAGI2_CONFIG:-$lightx2v_path/configs/magi2/platforms/mlu590/magi2_8gpu.json}" \
   --prompt "A golden retriever sprints across wet sand along an ocean shoreline at sunset, ocean waves crashing with natural ambient surf sound." \
   --save_result_path "${MAGI2_OUTPUT:-$lightx2v_path/save_results/output_magi2_t2av_mlu.mp4}" "$@"

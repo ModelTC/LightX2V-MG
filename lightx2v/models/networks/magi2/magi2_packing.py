@@ -207,16 +207,6 @@ def build_multimodal_coords(
     return coords
 
 
-class ModalityOrder:
-    """Local sequence order for RoPE, contiguous modality groups for stacked projections."""
-
-    def __init__(self, rows):
-        groups = [rows[kind] for kind in (MAGI2_MODALITY_VIDEO, MAGI2_MODALITY_AUDIO, MAGI2_MODALITY_TEXT)]
-        self.perm = torch.cat(groups)
-        self.inv_perm = torch.argsort(self.perm)
-        self.sizes = [len(group) for group in groups]
-
-
 class Magi2OfficialSequence:
     """Pre-packed multimodal sequence for one official MAGI-2 request (zero syncs inside denoising loop).
 
@@ -328,25 +318,6 @@ class Magi2OfficialSequence:
 
         self._valid_local_end = max(0, min(self.local_len, self.valid - self.local_start))
 
-        self.order = None
-        self.rope = None
-        self._time_embeddings = None
-
-    def prepare_timesteps(self, scheduler):
-        # All generated rows of a modality share a timestep except the fixed first frame.
-        times = torch.stack((scheduler.video_ts, scheduler.audio_ts)).to(self.device)
-        self._time_embeddings = sinusoidal_embedding_1d_scaled(self.time_channel_dim, times.flatten()).view(2, times.size(1), -1)
-        self._features = self.local_static_x.new_zeros((self.local_len, self.time_channel_dim))
-        self._features[: self._valid_local_end] = self._time_embeddings[0, -1]
-        self._video_start = max(0, self.hw - self.local_start) if scheduler.first_frame_tokens is not None else 0
-
-    def copy_step_latents(self, out, video_tokens, audio_tokens):
-        """Copy only the generated rows owned by this sequence-parallel rank."""
-        if self._v_src_hi > self._v_src_lo:
-            out[self._v_dst_lo : self._v_dst_hi, : video_tokens.shape[1]] = video_tokens[self._v_src_lo : self._v_src_hi]
-        if audio_tokens is not None and self._a_src_hi > self._a_src_lo:
-            out[self._a_dst_lo : self._a_dst_hi, : audio_tokens.shape[1]] = audio_tokens[self._a_src_lo : self._a_src_hi]
-
     def build_local_step_inputs(
         self,
         *,
@@ -354,27 +325,21 @@ class Magi2OfficialSequence:
         video_t_per_frame: torch.Tensor,
         audio_tokens: torch.Tensor | None,
         audio_t: float,
-        step_idx: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Build `(x_local [s, 64], time_features_local [s, time_channel_dim])` for one step."""
-        if self._time_embeddings is not None and step_idx is not None:
-            self.copy_step_latents(self.local_static_x, video_tokens, audio_tokens)
-            if self._v_dst_hi > self._video_start:
-                self._features[self._video_start : self._v_dst_hi] = self._time_embeddings[0, step_idx]
-            if self._a_dst_hi > self._a_dst_lo:
-                self._features[self._a_dst_lo : self._a_dst_hi] = self._time_embeddings[1, step_idx]
-            return self.local_static_x, self._features
-
         x_local = self.local_static_x.clone()
-        self.copy_step_latents(x_local, video_tokens, audio_tokens)
         raw_t = torch.zeros(self.local_len, dtype=torch.float32, device=self.device)
 
         if self._v_src_hi > self._v_src_lo:
+            v_slice = video_tokens[self._v_src_lo : self._v_src_hi]
+            x_local[self._v_dst_lo : self._v_dst_hi, : v_slice.shape[1]] = v_slice.float()
             # Map token indices to frame indices via integer division by H*W.
             v_all_t = video_t_per_frame.float().to(self.device).repeat_interleave(self.hw)
             raw_t[self._v_dst_lo : self._v_dst_hi] = v_all_t[self._v_src_lo : self._v_src_hi]
 
         if audio_tokens is not None and self._a_src_hi > self._a_src_lo:
+            a_slice = audio_tokens[self._a_src_lo : self._a_src_hi]
+            x_local[self._a_dst_lo : self._a_dst_hi, : a_slice.shape[1]] = a_slice.float()
             raw_t[self._a_dst_lo : self._a_dst_hi] = float(audio_t)
 
         time_features = sinusoidal_embedding_1d_scaled(self.time_channel_dim, raw_t)

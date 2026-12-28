@@ -8,7 +8,7 @@ import io
 import math
 import os
 import time
-from contextlib import nullcontext, suppress
+from contextlib import suppress
 
 import torch
 import torch.distributed as dist
@@ -39,7 +39,6 @@ from lightx2v.models.networks.magi2.references import (
     split_groups,
 )
 from lightx2v.models.runners.magi2.base_magi2_runner import Magi2BaseRunner
-from lightx2v.models.runners.magi2.conditions import Magi2Conditions
 from lightx2v.models.schedulers.magi2 import Magi2EulerScheduler
 from lightx2v.models.video_encoders.hf.magi2 import Magi2WanImageVAE, load_magi2_turbo_vae
 from lightx2v.server.metrics import monitor_cli
@@ -92,11 +91,9 @@ class Magi2Runner(Magi2BaseRunner):
 
     def __init__(self, config: dict) -> None:
         super().__init__(config)
-        self._grouped_layout = config.get("weight_layout") == "stacked"
-        self._rank0_codec = self._grouped_layout and not config.get("vae_decode_parallel", True)
         self.model: Magi2Model | None = None
         self.text_encoder: Magi2JointQwen35Encoder | None = None
-        self.video_vae: Magi2WanImageVAE | Magi2Conditions | None = None
+        self.video_vae: Magi2WanImageVAE | None = None
         self.turbo_vae = None
         self.audio_vae: Magi2EarVAE | None = None
         self.scheduler: Magi2EulerScheduler | None = None
@@ -119,11 +116,6 @@ class Magi2Runner(Magi2BaseRunner):
         self._load_vaes()
 
     def _load_vaes(self) -> None:
-        if self._rank0_codec:
-            if self.is_main_process:
-                self.video_vae = Magi2Conditions(self.config, self.device)
-                self.turbo_vae = self.video_vae.turbo
-            return
         if self._is_video_decode_rank:
             use_turbo = bool(self.config.get("use_turbo_vae", True))
             self._load_video_vae(force_cpu_offload=use_turbo)
@@ -143,16 +135,13 @@ class Magi2Runner(Magi2BaseRunner):
         self.arch_config = self.model.arch_config
 
     def _load_text_encoder(self, *, pin_cpu_weights: bool | None = None) -> None:
-        if pin_cpu_weights is None:
-            pin_cpu_weights = self.config["pin_cpu_memory"] if self._grouped_layout else self.config.get("pin_cpu_weights", True)
         self.text_encoder = Magi2JointQwen35Encoder(
             checkpoint_dir=self.config["text_encoder_ckpt"],
             device=self.device,
             param_dtype=self.param_dtype,
             cpu_offload=bool(self.config.get("text_encoder_cpu_offload", True)),
             quant_scheme=self.config.get("text_encoder_quant_scheme"),
-            pin_cpu_weights=pin_cpu_weights,
-            direct_io_workers=self.config.get("magi2_direct_io_workers", 0),
+            pin_cpu_weights=self.config.get("pin_cpu_weights", True) if pin_cpu_weights is None else pin_cpu_weights,
             text_cache_size=int(self.config.get("magi2_text_cache_size", 0)),
             host_group=self.host_group,
         )
@@ -173,7 +162,7 @@ class Magi2Runner(Magi2BaseRunner):
             param_dtype=self.param_dtype,
             cpu_offload=bool(self.config.get("vae_cpu_offload", True)),
             pin_output=bool(self.config.get("magi2_pin_video_output", True)),
-            use_compile=bool(self.config.get("use_compile", False)),
+            use_compile=bool(self.config.get("vae_use_compile", self.config.get("use_compile", False))),
             compile_backend=str(self.config.get("compile_backend", "default")),
             compile_options=self.config.get("compile_options"),
         )
@@ -217,6 +206,12 @@ class Magi2Runner(Magi2BaseRunner):
 
             first_frame = None
             pil_image = _load_first_frame_image(image_input)
+            if self.video_vae is None and (pil_image is not None or images or videos):
+                self._load_video_vae()
+            if pil_image is not None:
+                assert self.video_vae is not None
+                first_frame = self.video_vae.encode_first_frame(pil_image, width=width, height=height)
+
             ref_audios = []
             if audios:
                 codec = self._get_audio_vae()
@@ -224,15 +219,10 @@ class Magi2Runner(Magi2BaseRunner):
 
             ref_images = []
             ref_videos = []
-            if pil_image is not None or images or videos:
-                if self.video_vae is None:
-                    self._load_video_vae()
+            if images or videos:
                 assert self.video_vae is not None
-                with self.video_vae.encoding() if self._rank0_codec else nullcontext():
-                    if pil_image is not None:
-                        first_frame = self.video_vae.encode_first_frame(pil_image, width=width, height=height)
-                    ref_images = [self.video_vae.encode_frames(prepare_reference_image(p)) for p in images]
-                    ref_videos = [self.video_vae.encode_frames(prepare_reference_video(p)) for p in videos]
+                ref_images = [self.video_vae.encode_frames(prepare_reference_image(p)) for p in images]
+                ref_videos = [self.video_vae.encode_frames(prepare_reference_video(p)) for p in videos]
 
             # Reference lengths are now exact. Reject before broadcasting latents and packing GPU buffers.
             if sparse_lengths is not None and groups:
@@ -360,9 +350,6 @@ class Magi2Runner(Magi2BaseRunner):
             first_frame_latent=first_frame_latent,
         )
 
-        if self._grouped_layout:
-            seq.prepare_timesteps(self.scheduler)
-
         # 3. Euler denoising loop (no CFG, dual video/audio shifts, clean first-frame hold).
         if measure_dit:
             torch.get_device_module(self.device).synchronize()
@@ -388,7 +375,6 @@ class Magi2Runner(Magi2BaseRunner):
                         else:
                             pred_v, pred_a = self.model.infer(
                                 seq=seq,
-                                step_idx=step_idx,
                                 video_tokens=self.scheduler.video_latents,
                                 video_t_per_frame=video_t,
                                 audio_tokens=self.scheduler.audio_latents,
@@ -402,10 +388,8 @@ class Magi2Runner(Magi2BaseRunner):
             torch.get_device_module(self.device).synchronize()
             dit_end = time.perf_counter()
             self.last_dit_seconds = dit_end - dit_start
-        del seq, pred_v, pred_a
+        del seq
         clear_magi2_runtime_caches()
-        if self._grouped_layout and self._is_video_decode_rank and self.config.get("magi2_block_resident_gb", 0):
-            self.model.release_block_buffers()
 
         # 4-5. Decode Video (TurboVAED / Wan2.2 VAE) and Audio (εar-VAE).
         t_lat, h_lat, w_lat = grid
@@ -424,10 +408,7 @@ class Magi2Runner(Magi2BaseRunner):
         ):
             with ProfilingContext4DebugL1("Run Video VAE Decoder"):
                 frames_thwc = None
-                if self._rank0_codec:
-                    if self.is_main_process:
-                        frames_thwc = self.video_vae.decode_video(video_grid_5d[0], video_decoder, fps)
-                elif self._is_video_decode_rank:
+                if self._is_video_decode_rank:
                     decoder = self.turbo_vae if video_decoder == "turbo" else self.video_vae
                     assert decoder is not None
                     parallel = bool(self.config.get("vae_decode_parallel", True))
@@ -448,12 +429,7 @@ class Magi2Runner(Magi2BaseRunner):
             audio_waveform = None
             with ProfilingContext4DebugL1("Run Audio VAE Decoder"):
                 if self.is_main_process and audio_latents is not None and audio_latents.numel() > 0:
-                    codec = self._get_audio_vae()
-                    audio_waveform = codec.decode(audio_latents)
-                    if self._rank0_codec and not input_info.return_result_tensor:
-                        # Keep only complete AAC packets within the generated video.
-                        packets = int(len(frames_thwc) * codec.sample_rate / fps / 1024)
-                        audio_waveform = audio_waveform[:, : packets * 1024]
+                    audio_waveform = self._get_audio_vae().decode(audio_latents)
 
         if measure_dit and self.is_main_process:
             # The resident decoders return CPU tensors. Reuse the DiT fences for wall times.

@@ -12,6 +12,8 @@ import torch.distributed as dist
 from loguru import logger
 from safetensors import safe_open
 
+_DIRECT_IO_SUPPORTED = all(hasattr(os, key) for key in ("memfd_create", "O_DIRECT", "preadv"))
+
 
 def _direct_stage(path, readers):
     """Return a caller-owned memfd with exactly the original file bytes."""
@@ -70,7 +72,7 @@ def staged_files(paths, *, readers, group=None):
         yield safe_open
         return
     paths = tuple(map(os.fspath, paths))
-    supported = all(hasattr(os, key) for key in ("memfd_create", "O_DIRECT", "preadv"))
+    supported = _DIRECT_IO_SUPPORTED
     if group is not None:
         plans = _group_values(group, (paths, supported, os.uname().nodename if supported else None))
         if any(plan[0] != paths for plan in plans):

@@ -14,7 +14,6 @@ from lightx2v.models.networks.magi2.weights.common import (
     Magi2DenseMLPWeights,
     Magi2MoEMLPWeights,
     Magi2ModalityLinearWeights,
-    make_block_linear,
     make_fp32_rms_weight,
     make_tensor_weight,
 )
@@ -45,7 +44,6 @@ class Magi2OfficialAttentionWeights(WeightModule):
         arch: Magi2ArchConfig,
         *,
         num_modality: int,
-        stacked: bool = False,
         create_cuda_buffer: bool = False,
     ) -> None:
         super().__init__()
@@ -59,11 +57,9 @@ class Magi2OfficialAttentionWeights(WeightModule):
         self.register_parameter("sinks", make_tensor_weight(f"{prefix}.attn.sinks", create_cuda_buffer=create_cuda_buffer))
         self.add_module(
             "linear_qkv",
-            make_block_linear(
+            projection_weights(
                 config,
                 f"{prefix}.linear_qkv.weight",
-                stacked=stacked,
-                modality_factory=projection_weights,
                 out_features=qkv_out,
                 num_modality=num_modality,
                 create_cuda_buffer=create_cuda_buffer,
@@ -71,10 +67,9 @@ class Magi2OfficialAttentionWeights(WeightModule):
         )
         self.add_module(
             "linear_g",
-            make_block_linear(
+            Magi2ModalityLinearWeights(
                 config,
                 f"{prefix}.linear_g.weight",
-                stacked=stacked,
                 out_features=arch.num_attention_heads,
                 num_modality=num_modality,
                 force_fp32=True,
@@ -83,11 +78,9 @@ class Magi2OfficialAttentionWeights(WeightModule):
         )
         self.add_module(
             "linear_proj",
-            make_block_linear(
+            projection_weights(
                 config,
                 f"{prefix}.linear_proj.weight",
-                stacked=stacked,
-                modality_factory=projection_weights,
                 out_features=arch.hidden_size,
                 num_modality=num_modality,
                 create_cuda_buffer=create_cuda_buffer,
@@ -110,7 +103,6 @@ class Magi2BlockWeights(WeightModule):
         self.layer_idx = layer_idx
         self.is_mm_layer = layer_idx in arch.mm_layers
         self.is_moe_layer = layer_idx in arch.moe_layers
-        stacked = config.get("weight_layout") == "stacked"
         num_modality = arch.num_modality if self.is_mm_layer else 1
         self.num_modality = num_modality
         prefix = f"blocks.{layer_idx}"
@@ -124,7 +116,6 @@ class Magi2BlockWeights(WeightModule):
                 config,
                 arch,
                 num_modality=num_modality,
-                stacked=stacked,
                 create_cuda_buffer=create_cuda_buffer,
             ),
         )
@@ -139,7 +130,6 @@ class Magi2BlockWeights(WeightModule):
                 Magi2MoEMLPWeights(
                     f"{prefix}.mlp",
                     config,
-                    stacked=stacked,
                     hidden_size=arch.hidden_size,
                     split_merge_dim=arch.split_merge_dim,
                     num_modality=arch.num_modality,
@@ -149,13 +139,13 @@ class Magi2BlockWeights(WeightModule):
                 ),
             )
         else:
+            dense_weights = get_extension("weights", "dense_weights", Magi2DenseMLPWeights)
             self.add_module(
                 "mlp",
-                Magi2DenseMLPWeights(
+                dense_weights(
                     f"{prefix}.mlp",
                     config,
                     intermediate_size=arch.dense_intermediate_size,
-                    stacked=stacked,
                     hidden_size=arch.hidden_size,
                     num_modality=num_modality,
                     create_cuda_buffer=create_cuda_buffer,

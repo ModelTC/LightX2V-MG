@@ -41,13 +41,6 @@ def get_transposed_weight_copy():
     return getattr(platform, "copy_transposed_weight_to_device", None)
 
 
-def get_expert_unpacker(device):
-    if global_var.PLATFORM == "cambricon_mlu" and device.type == "mlu":
-        from .cambricon_mlu import unpack_expert
-
-        return unpack_expert
-
-
 # Bind once so each block prefetch uses the native Tensor operation on CUDA.
 _weight_backend = get_block_offload_backend() if global_var.PLATFORM == "ascend_npu" else None
 copy_weight_ = getattr(_weight_backend, "copy_weight_", torch.Tensor.copy_)

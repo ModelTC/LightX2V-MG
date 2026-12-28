@@ -49,14 +49,13 @@ class PackedExpert:
         return sum(t.nbytes for chunk in self.chunks for t in chunk)
 
     def copy_to(self, target):
-        from lightx2v_platform.ops.offload import get_expert_unpacker
+        from lightx2v_platform.ops.offload.cambricon_mlu import unpack_expert
 
-        decode = get_expert_unpacker(target.device)
         for blob, dst in zip(self.chunks, target.view(-1).split(TILE), strict=True):
             if len(blob) == 1:
                 dst.copy_(blob[0], non_blocking=True)
             else:
-                decode(blob, dst.view(torch.int16))
+                unpack_expert(blob, dst.view(torch.int16))
 
 
 class Magi2ExpertWeight(DefaultTensor):

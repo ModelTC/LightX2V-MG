@@ -4,7 +4,8 @@ import triton
 import triton.language as tl
 from torch_mlu_ops.triton.utils import get_total_core_num
 
-from lightx2v.common.ops.swiglu7 import SWIGLU7_ALPHA, SWIGLU7_LIMIT
+SWIGLU7_ALPHA = 1.702
+SWIGLU7_LIMIT = 7.0
 
 
 @triton.jit

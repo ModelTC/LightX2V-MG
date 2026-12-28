@@ -24,7 +24,6 @@ from lightx2v.models.networks.magi2.magi2_packing import (
     MAGI2_MODALITY_TEXT,
     MAGI2_MODALITY_VIDEO,
     Magi2OfficialSequence,
-    ModalityOrder,
 )
 from lightx2v.models.networks.magi2.packing import (
     SEQ_BUCKET,
@@ -106,14 +105,12 @@ class Magi2PreInfer:
         video_t_per_frame: torch.Tensor,
         audio_tokens: torch.Tensor | None,
         audio_t: float,
-        step_idx: int | None = None,
     ) -> Magi2PreInferOut:
         x_local, time_features_local = seq.build_local_step_inputs(
             video_tokens=video_tokens,
             video_t_per_frame=video_t_per_frame,
             audio_tokens=audio_tokens,
             audio_t=audio_t,
-            step_idx=step_idx,
         )
         modality = seq.local_modality
         rows = torch.zeros(x_local.shape[0], self.width, dtype=self.param_dtype, device=x_local.device)
@@ -133,15 +130,8 @@ class Magi2PreInfer:
             rows[t_rows] = weights.text_embedder.apply(seq.local_text.float()).to(rows.dtype)
 
         rows[:, : time_features_local.shape[1]] = time_features_local.float()
-        if self.config.get("weight_layout") == "stacked":
-            if seq.order is None:
-                seq.order = ModalityOrder(seq.local_rows)
-            modality = seq.order
-            rows = rows[modality.perm]
         streams = rows.reshape(rows.shape[0], self.arch.num_stream, self.arch.hidden_size)
-        if seq.rope is None:
-            seq.rope = self._rope(seq.local_coords)
-        rope = seq.rope
+        rope = self._rope(seq.local_coords)
         if self.config.get("attn_type") == "sage_attn2_sparse" and seq.sparse_blocks is None:
             from lightx2v_kernel.nvidia.triton.sage_attn2_sparse import protected_blocks
 

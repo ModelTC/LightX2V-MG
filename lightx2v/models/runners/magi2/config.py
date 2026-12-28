@@ -36,7 +36,7 @@ def configure_expert_parallelism(config: dict, seq_p_size: int, moe_num_heads: i
         raise ValueError("parallel.ep_chunk_size must be positive")
 
     ep_size = int(parallel.get("ep_size", seq_p_size))
-    if ep_size < 1 or seq_p_size % ep_size != 0 or moe_num_heads % ep_size != 0:
+    if seq_p_size < 1 or ep_size < 1 or seq_p_size % ep_size != 0 or moe_num_heads % ep_size != 0:
         raise ValueError(f"parallel.ep_size ({ep_size}) must divide parallel.seq_p_size ({seq_p_size}) and moe_num_heads ({moe_num_heads})")
     parallel["ep_size"] = ep_size
     parallel.setdefault("overlap_ep", True)
@@ -57,27 +57,24 @@ def load_config(deployment_config: dict) -> dict:
     if not model_path:
         raise ValueError("MAGI-2 requires model_path pointing to sand-ai/MAGI-2 (or MAGI-2-Dev)")
 
-    if deployment_config.get("weight_layout") not in (None, "stacked"):
-        raise ValueError("weight_layout must be stacked or omitted")
-    stacked = deployment_config.get("weight_layout") == "stacked"
     config = {
         "model_cls": "magi2",
         "attn_type": "flash_attn3",
         "sage2_load_balance": True,
         "use_turbo_vae": True,
-        "vae_decode_parallel": not stacked,
+        "vae_decode_parallel": True,
         "text_encoder_cpu_offload": True,
         "vae_cpu_offload": True,
-        "cpu_offload": stacked,
+        "cpu_offload": False,
         "offload_granularity": "block",
         "cpu_offload_block_contiguous": False,
         "pre_post_resident": True,
-        "first_block_resident": not stacked,
+        "first_block_resident": True,
         "pin_cpu_weights": True,
         "use_compile": True,
         "warmup": True,
         "enable_cfg": False,
-        "audio_latent_fps": 43.066 if stacked else MAGI2_AUDIO_LATENT_FPS,
+        "audio_latent_fps": MAGI2_AUDIO_LATENT_FPS,
         "time_pos_fps": 5.0,
         "request_defaults": {
             "seed": 42,
@@ -94,9 +91,6 @@ def load_config(deployment_config: dict) -> dict:
             "reference_groups": [],
         },
     }
-    if stacked:
-        config["pin_cpu_memory"] = True
-        config["video_codec_options"] = {"crf": "17", "preset": "medium", "bf": "0"}
     config = merge_config(config, deployment_config)
     if config.get("magi2_slot_graph"):
         if not config["use_compile"] or config.get("compile_backend", "default") != "default" or not config.get("magi2_fullgraph"):
@@ -108,12 +102,7 @@ def load_config(deployment_config: dict) -> dict:
         config["use_cuda_graph"] = True  # Configure NCCL graph support before group initialization.
     attention_backends = ("flash_attn3", "sage_attn2", "sage_attn2_triton", "sage_attn2_sparse", "flashinfer_nvfp4")
     attention_backends += get_extension("runner", "attention_backends", ())
-    if stacked:
-        from lightx2v.utils.registry_factory import ATTN_WEIGHT_REGISTER
-
-        if not hasattr(ATTN_WEIGHT_REGISTER.get(config["attn_type"]), "apply_with_lse"):
-            raise ValueError("Stacked MAGI-2 requires a registered attention backend with apply_with_lse")
-    elif config["attn_type"] not in attention_backends:
+    if config["attn_type"] not in attention_backends:
         raise ValueError(f"MAGI-2 attn_type must be one of {attention_backends}, got {config['attn_type']!r}")
 
     if not isinstance(config["sage2_load_balance"], bool):
@@ -193,8 +182,6 @@ def load_config(deployment_config: dict) -> dict:
     cfg_p_size = int(parallel.get("cfg_p_size", 1))
     seq_p_size = int(parallel.get("seq_p_size", 1))
     tensor_p_size = int(parallel.get("tensor_p_size", 1))
-    if seq_p_size < 1:
-        raise ValueError("MAGI-2 requires a positive seq_p_size")
     if tensor_p_size != 1:
         raise ValueError(f"MAGI-2 uses Ulysses SP + MoE EP and requires tensor_p_size=1, got {tensor_p_size}")
     if cfg_p_size != 1:
@@ -208,29 +195,6 @@ def load_config(deployment_config: dict) -> dict:
     kv_heads = arch.num_query_groups if parallel_kv_heads is None else parallel_kv_heads(config, seq_p_size, arch.num_query_groups)
     if arch.num_attention_heads % seq_p_size != 0 or kv_heads % seq_p_size != 0:
         raise ValueError(f"MAGI-2 seq_p_size ({seq_p_size}) must divide num_attention_heads ({arch.num_attention_heads}) and num_query_groups ({arch.num_query_groups})")
-
-    workers = config.get("magi2_direct_io_workers", 0)
-    if type(workers) is not int or workers < 0:
-        raise ValueError("magi2_direct_io_workers must be a non-negative integer")
-    if workers:
-        pin = config.get("magi2_pin_cpu_weights", config.get("pin_cpu_memory")) if stacked else config["pin_cpu_weights"]
-        if config["cpu_offload"] and not pin:
-            raise ValueError("Direct checkpoint prefetch requires pinned offload weights to release temporary shared mappings")
-        if seq_p_size > int(os.environ.get("LOCAL_WORLD_SIZE", seq_p_size)):
-            raise ValueError("Shared checkpoint prefetch requires a node-local sequence parallel group")
-
-    if stacked:
-        if parallel.get("seq_p_attn_type", "ulysses") != "ulysses" or parallel.get("ep_size", seq_p_size) != seq_p_size:
-            raise ValueError("Grouped MAGI-2 requires the same Ulysses SP and EP group")
-        if config.get("dit_quantized") or config.get("use_compile") or config.get("token_chunk_size"):
-            raise ValueError("Stacked MAGI-2 requires eager BF16 inference without token_chunk_size")
-        if any(parallel.get(k) for k in ("ep_quant_scheme", "seq_p_quant_scheme", "ep_chunk_size", "sp_head_chunk")):
-            raise ValueError("Stacked MAGI-2 uses unquantized, unchunked SP and EP communication")
-        chunk = config.get("moe_chunk_size", 0)
-        if type(chunk) is not int or chunk < 0:
-            raise ValueError("moe_chunk_size must be a non-negative integer")
-    if parallel.get("shard_linear") and (not stacked or seq_p_size == 1 or (config["cpu_offload"] and config["offload_granularity"] != "block")):
-        raise ValueError("shard_linear requires weight_layout=stacked, seq_p_size > 1 and resident weights or block offload")
 
     chunk = parallel.get("sp_head_chunk", 0)
     if type(chunk) is not int or chunk < 0 or (chunk and (seq_p_size != arch.num_query_groups or arch.num_attention_heads % (seq_p_size * chunk))):

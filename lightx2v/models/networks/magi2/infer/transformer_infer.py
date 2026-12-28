@@ -16,7 +16,6 @@ from lightx2v.models.networks.magi2.arch_config import (
     Magi2PreviewArchConfig,
     Magi2RefinerArchConfig,
 )
-from lightx2v.models.networks.magi2.infer import grouped
 from lightx2v.models.networks.magi2.infer.module_io import (
     Magi2PreInferOut,
     Magi2PreviewPreInferOut,
@@ -76,11 +75,6 @@ class _Magi2BaseTransformerInfer(BaseTransformerInfer):
         ep_group: dist.ProcessGroup | None = None,
     ) -> None:
         self.config = config
-        self.stacked = config.get("weight_layout") == "stacked"
-        if self.stacked:
-            from lightx2v.common.ops.moe.grouped_moe import get_grouped_moe
-
-            self.grouped_moe = get_grouped_moe()
         self.arch = arch
         self.sp_group = sp_group
         self.ep_group = ep_group
@@ -92,7 +86,7 @@ class _Magi2BaseTransformerInfer(BaseTransformerInfer):
         self.overlap_ep = bool((config.get("parallel") or {}).get("overlap_ep", True))
         self.ep_chunk_size = (config.get("parallel") or {}).get("ep_chunk_size")
         self.ep_quant_scheme = (config.get("parallel") or {}).get("ep_quant_scheme")
-        self.reference_precision = self.stacked or config.get("magi2_reference_precision", False)
+        self.reference_precision = config.get("magi2_reference_precision", False)
         self.fp8_qmax = config.get("dit_fp8_activation_qmax")
         self.share_moe_input_quant = config.get("share_moe_input_quant", False)
         # Other architectures may use different GEMMs for fused and standalone FP8.
@@ -143,9 +137,6 @@ class _Magi2BaseTransformerInfer(BaseTransformerInfer):
     def close(self) -> None:
         self.compiled_blocks.clear()
 
-    def _swiglu7(self, x):
-        return grouped.swiglu7(x) if self.stacked else swiglu7_interleaved(x)
-
     def _infer_dense_mlp(
         self,
         mlp_w: Magi2DenseMLPWeights,
@@ -155,7 +146,7 @@ class _Magi2BaseTransformerInfer(BaseTransformerInfer):
         pre_normed: bool = False,
     ) -> torch.Tensor:
         h = x if pre_normed else apply_modality_rms_norm(x, mlp_w.pre_norm.weight, num_modality=mlp_w.num_modality, modality_ids=modality_ids, eps=mlp_w.pre_norm.eps)
-        h = self._swiglu7(mlp_w.up_gate_proj.apply(h, modality_ids))
+        h = swiglu7_interleaved(mlp_w.up_gate_proj.apply(h, modality_ids))
         return mlp_w.down_proj.apply(h, modality_ids)
 
     def _infer_moe_mlp(
@@ -172,27 +163,24 @@ class _Magi2BaseTransformerInfer(BaseTransformerInfer):
         local_num_heads = arch.moe_num_heads // self.ep_size
 
         # Keep expert dispatch, independent shared projections and combine in one compiled op.
-        if not self.stacked and (
-            (
-                moe.fp8
-                and not any(
-                    mm.has_lora_branch
-                    for mm in (
-                        mlp_w.merge_linear,
-                        mlp_w.shared_expert_fc1,
-                        mlp_w.shared_expert_fc2,
-                        *mlp_w.modality_specific_shared_expert_fc1.linears,
-                        *mlp_w.modality_specific_shared_expert_fc2.linears,
-                    )
+        if (
+            moe.fp8
+            and not any(
+                mm.has_lora_branch
+                for mm in (
+                    mlp_w.merge_linear,
+                    mlp_w.shared_expert_fc1,
+                    mlp_w.shared_expert_fc2,
+                    *mlp_w.modality_specific_shared_expert_fc1.linears,
+                    *mlp_w.modality_specific_shared_expert_fc2.linears,
                 )
             )
-            or (
-                _is_plain_bf16_mm(mlp_w.merge_linear)
-                and _is_plain_bf16_mm(mlp_w.shared_expert_fc1)
-                and _is_plain_bf16_mm(mlp_w.shared_expert_fc2)
-                and mlp_w.modality_specific_shared_expert_fc1.is_plain_bf16
-                and mlp_w.modality_specific_shared_expert_fc2.is_plain_bf16
-            )
+        ) or (
+            _is_plain_bf16_mm(mlp_w.merge_linear)
+            and _is_plain_bf16_mm(mlp_w.shared_expert_fc1)
+            and _is_plain_bf16_mm(mlp_w.shared_expert_fc2)
+            and mlp_w.modality_specific_shared_expert_fc1.is_plain_bf16
+            and mlp_w.modality_specific_shared_expert_fc2.is_plain_bf16
         ):
             split = mlp_w.split_linear
             xq = xs = None
@@ -239,17 +227,40 @@ class _Magi2BaseTransformerInfer(BaseTransformerInfer):
                 self.reference_precision,
             )
 
-        # Shared EP schedule for quantized, LoRA and stacked BF16 projections.
+        # Quantized / LoRA MMWeight path (uses native MMWeight.apply with EP all-to-all overlap).
         moe_in = mlp_w.split_linear.apply(h)
         num_tokens = h.shape[0]
         moe_hidden = moe_in.shape[1]
         head_dim = moe_hidden // arch.moe_num_heads
+        gate_fp32 = moe.router_gate.tensor
+        gate3 = get_gate_bf16x3(gate_fp32)
+
         if self.ep_size == 1:
             owned = moe_in.view(num_tokens, local_num_heads, head_dim)
-            routed = self._local_experts(owned, moe, local_num_heads).reshape(num_tokens, moe_hidden)
+            routed = magi2_mh_moe_ranked_op(
+                owned,
+                gate3,
+                gate_fp32,
+                moe.router_expert_bias.tensor,
+                moe.experts_w13.tensor,
+                moe.experts_w2.tensor,
+                arch.moe_top_k,
+                arch.moe_route_scale,
+                arch.moe_route_norm,
+                arch.moe_score_func,
+                local_num_heads,
+                arch.moe_num_experts,
+                moe.w13_scale.tensor if moe.fp8 else None,
+                moe.w2_scale.tensor if moe.fp8 else None,
+                self.fp8_qmax,
+                self.reference_precision,
+            ).reshape(num_tokens, moe_hidden)
             routed = mlp_w.merge_linear.apply(routed)
-            agnostic = mlp_w.shared_expert_fc2.apply(self._swiglu7(mlp_w.shared_expert_fc1.apply(h)))
-            per_mod = mlp_w.modality_specific_shared_expert_fc2.apply(self._swiglu7(mlp_w.modality_specific_shared_expert_fc1.apply(h, modality_ids)), modality_ids)
+            agnostic = mlp_w.shared_expert_fc2.apply(swiglu7_interleaved(mlp_w.shared_expert_fc1.apply(h)))
+            per_mod = mlp_w.modality_specific_shared_expert_fc2.apply(
+                swiglu7_interleaved(mlp_w.modality_specific_shared_expert_fc1.apply(h, modality_ids)),
+                modality_ids,
+            )
             return combine_moe_outputs(routed, agnostic, per_mod, shared_first=self.reference_precision)
 
         send_disp = moe_in.view(num_tokens, self.ep_size, local_num_heads, head_dim).transpose(0, 1).contiguous()
@@ -257,32 +268,12 @@ class _Magi2BaseTransformerInfer(BaseTransformerInfer):
         receive = start_exchange(send_disp, self.ep_group, None)
         if not self.overlap_ep:
             recv_disp = receive()
-        agnostic = mlp_w.shared_expert_fc2.apply(self._swiglu7(mlp_w.shared_expert_fc1.apply(h)))
+        agnostic = mlp_w.shared_expert_fc2.apply(swiglu7_interleaved(mlp_w.shared_expert_fc1.apply(h)))
         if self.overlap_ep:
             recv_disp = receive()
 
         owned = recv_disp.reshape(self.ep_size * num_tokens, local_num_heads, head_dim)
-        moe_out = self._local_experts(owned, moe, local_num_heads)
-        send_undisp = moe_out.view(self.ep_size, num_tokens, local_num_heads, head_dim).contiguous()
-        receive = start_exchange(send_undisp, self.ep_group, None)
-        if not self.overlap_ep:
-            recv_undisp = receive()
-        per_mod = mlp_w.modality_specific_shared_expert_fc2.apply(
-            self._swiglu7(mlp_w.modality_specific_shared_expert_fc1.apply(h, modality_ids)),
-            modality_ids,
-        )
-        if self.overlap_ep:
-            recv_undisp = receive()
-        routed_full = recv_undisp.transpose(0, 1).contiguous().view(num_tokens, moe_hidden)
-        return combine_moe_outputs(mlp_w.merge_linear.apply(routed_full), agnostic, per_mod, shared_first=self.reference_precision)
-
-    def _local_experts(self, owned, moe, local_num_heads):
-        arch = self.arch
-        if self.stacked:
-            return grouped.routed_experts(owned, moe, arch, self.grouped_moe, self.config.get("moe_chunk_size", 0))
-        gate_fp32 = moe.router_gate.tensor
-        gate3 = get_gate_bf16x3(gate_fp32)
-        return magi2_mh_moe_ranked_op(
+        moe_out = magi2_mh_moe_ranked_op(
             owned,
             gate3,
             gate_fp32,
@@ -300,6 +291,18 @@ class _Magi2BaseTransformerInfer(BaseTransformerInfer):
             self.fp8_qmax,
             self.reference_precision,
         )
+        send_undisp = moe_out.view(self.ep_size, num_tokens, local_num_heads, head_dim).contiguous()
+        receive = start_exchange(send_undisp, self.ep_group, None)
+        if not self.overlap_ep:
+            recv_undisp = receive()
+        per_mod = mlp_w.modality_specific_shared_expert_fc2.apply(
+            swiglu7_interleaved(mlp_w.modality_specific_shared_expert_fc1.apply(h, modality_ids)),
+            modality_ids,
+        )
+        if self.overlap_ep:
+            recv_undisp = receive()
+        routed_full = recv_undisp.transpose(0, 1).contiguous().view(num_tokens, moe_hidden)
+        return combine_moe_outputs(mlp_w.merge_linear.apply(routed_full), agnostic, per_mod, shared_first=self.reference_precision)
 
     def infer(self, block_weights, pre_infer_out):
         return self.infer_func(block_weights, pre_infer_out)
@@ -322,10 +325,6 @@ class Magi2TransformerInfer(_Magi2BaseTransformerInfer):
         self.scale_candidates = 127 if divisors is None else sum(1 << int(2 * (d - 4)) for d in divisors)
         self.seq_p_quant_scheme = (config.get("parallel") or {}).get("seq_p_quant_scheme")
         self.attn_type = config.get("attn_type", "flash_attn3")
-        if self.stacked:
-            from lightx2v.utils.registry_factory import ATTN_WEIGHT_REGISTER
-
-            self.attention = ATTN_WEIGHT_REGISTER[self.attn_type]()
         # Keep slot warmup and graph replay on the same implementation. Triton
         # backend negotiation and wave calibration require host synchronization.
         if self.attn_type == "sage_attn2_triton" and (config.get("magi2_slot_graph") or config.get("compile_options", {}).get("triton.cudagraphs")):
@@ -369,24 +368,7 @@ class Magi2TransformerInfer(_Magi2BaseTransformerInfer):
             views = self._chunk_views
         return pre.rope, ids, pre.used_tokens, pre.sparse_blocks, views
 
-    def _mhc_pre(self, streams, mhc, layer, modality_ids):
-        if self.stacked:
-            return grouped.mhc_pre(streams, mhc, layer.pre_norm, modality_ids.sizes, self.mhc_sinkhorn_iters)
-        return magi2_v2_mhc_pre_norm_fused_op(
-            streams,
-            mhc.proj.tensor,
-            mhc.bias.tensor,
-            self.mhc_rms_eps,
-            layer.pre_norm.weight,
-            layer.pre_norm.eps,
-            modality_ids,
-            mhc.num_modality,
-            layer.num_modality,
-        )
-
     def _mix(self, streams, block_out, post, res):
-        if self.stacked:
-            return grouped.mhc_post(streams, block_out, post, res)
         args = streams, block_out, post, res, self.mhc_sinkhorn_iters, self.mhc_eps
         if self.config.get("token_chunk_size") and not self.use_compile:
             return mix_residual_streams(*args, inplace=True)
@@ -402,12 +384,9 @@ class Magi2TransformerInfer(_Magi2BaseTransformerInfer):
         sparse_blocks: torch.Tensor | None = None,
     ) -> torch.Tensor:
         qkv = attn_w.linear_qkv.apply(x, modality_ids)
-        gate = attn_w.linear_g.apply(x.float() if self.stacked else x, modality_ids)
+        gate = attn_w.linear_g.apply(x, modality_ids)
         sinks_t = attn_w.sinks.tensor.squeeze(0) if attn_w.sinks.tensor.ndim == 2 and attn_w.sinks.tensor.shape[0] == 1 else attn_w.sinks.tensor
         sinks_local = sinks_t[..., self._sink_start : self._sink_end].contiguous()
-        if self.stacked:
-            out = grouped.attention(self.attention, qkv, gate, attn_w, rope, modality_ids, sinks_local, used_tokens, self.sp_group, self.head_dim)
-            return attn_w.linear_proj.apply(out, modality_ids)
         out = magi2_sink_attn_qkv_op(
             qkv,
             gate,
@@ -444,12 +423,32 @@ class Magi2TransformerInfer(_Magi2BaseTransformerInfer):
         sparse_blocks: torch.Tensor | None = None,
         modality_chunks: tuple[torch.Tensor, ...] | None = None,
     ) -> torch.Tensor:
-        attn_in, h_post, h_res = self._mhc_pre(streams, block.mhc_attn, block.attention, modality_ids)
+        attn_in, h_post, h_res = magi2_v2_mhc_pre_norm_fused_op(
+            streams,
+            block.mhc_attn.proj.tensor,
+            block.mhc_attn.bias.tensor,
+            self.mhc_rms_eps,
+            block.attention.pre_norm.weight,
+            block.attention.pre_norm.eps,
+            modality_ids,
+            block.num_modality,
+            block.attention.num_modality,
+        )
         attn_out = self._infer_attention(block.attention, attn_in, rope, modality_ids, used_tokens, sparse_blocks)
         streams = self._mix(streams, attn_out, h_post, h_res)
         del attn_in, attn_out
 
-        mlp_in, h_post, h_res = self._mhc_pre(streams, block.mhc_mlp, block.mlp, modality_ids)
+        mlp_in, h_post, h_res = magi2_v2_mhc_pre_norm_fused_op(
+            streams,
+            block.mhc_mlp.proj.tensor,
+            block.mhc_mlp.bias.tensor,
+            self.mhc_rms_eps,
+            block.mlp.pre_norm.weight,
+            block.mlp.pre_norm.eps,
+            modality_ids,
+            block.num_modality,
+            block.mlp.num_modality,
+        )
         project = self._infer_moe_mlp if block.is_moe_layer else self._infer_dense_mlp
         if modality_chunks is not None:
             # Token-wise MLPs need no overlap. All SP ranks have the same padded length.

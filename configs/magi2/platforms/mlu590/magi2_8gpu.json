@@ -13,7 +13,7 @@
   "use_compile": false,
   "warmup": false,
   "weight_layout": "stacked",
-  "attn_type": "mlu_flash_attn",
+  "attn_type": "flash_attn3",
   "moe_chunk_size": 16384,
   "parallel": {
     "seq_p_size": 8,
