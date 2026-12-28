@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import gc
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from typing import Any
 
 import torch
@@ -19,7 +19,6 @@ from lightx2v.models.networks.magi2.checkpoint_io import (
     Magi2ExpertShard,
     stream_magi2_units,
 )
-from lightx2v.models.networks.magi2.dense_sharding import DenseShardManager
 from lightx2v.models.networks.magi2.kernels import clear_magi2_runtime_caches
 from lightx2v.models.networks.magi2.weights.common import expand_modality_weights
 from lightx2v.utils.memory import maybe_empty_cache
@@ -106,6 +105,8 @@ class Magi2BaseModel(BaseTransformerModel):
 
     _loader_mode: str = "official"
     _model_label: str = "magi2"
+    _validate_checkpoint_unit = None
+    _pin_host_unit = None
 
     def __init__(
         self,
@@ -138,9 +139,6 @@ class Magi2BaseModel(BaseTransformerModel):
         self._on_gpu: bool = False
         self.transformer_infer = None
         self._plan_residency(initially_on_cpu=initially_on_cpu)
-        if config.get("dense_weight_sharding") and (self._loader_mode != "official" or param_dtype != torch.bfloat16 or lora_path is not None):
-            raise ValueError("dense_weight_sharding supports official BF16 MAGI-2 without LoRA")
-        self.dense_shards = DenseShardManager.from_config(config, self.sp_group)
 
         self._init_infer_class()
         self._init_weights(weight_dict=weight_dict)
@@ -161,10 +159,13 @@ class Magi2BaseModel(BaseTransformerModel):
             if self.config.get("dit_quantized", False):
                 raise ValueError("MAGI-2 contiguous block offload does not support dit_quantized")
 
-    def _device_ctx(self):
-        if self.device.type == AI_DEVICE:
-            return torch_device_module.device(self.device)
-        return nullcontext()
+    @contextmanager
+    def _device_slot_ctx(self):
+        # Reusable slots need version counters so copy_ invalidates cached gate
+        # and mHC conversions even when the caller loads under inference_mode.
+        device_ctx = torch_device_module.device(self.device) if self.device.type == AI_DEVICE else nullcontext()
+        with device_ctx, torch.inference_mode(False), torch.no_grad():
+            yield
 
     def _resolve_arch_config(self, model_path: str, config: dict):
         raise NotImplementedError
@@ -226,7 +227,6 @@ class Magi2BaseModel(BaseTransformerModel):
             self.arch_config,
             resident_block_indices=self.resident_block_indices,
         )
-        self.transformer_weights.dense_shards = self.dense_shards
         self.post_weight = self.post_weight_class(self.config)
 
     def _init_weights_impl(self, weight_dict=None) -> None:
@@ -236,8 +236,6 @@ class Magi2BaseModel(BaseTransformerModel):
             self._load_from_weight_dict(weight_dict)
         else:
             self._load_from_checkpoint_streaming()
-        if self.dense_shards is not None:
-            self.dense_shards.prepare()
 
         if self.config.get("lora_mode", "merge") in ("separate", "consumer") and self.lora_path is not None:
             self._register_lora(self.lora_path, self.lora_strength)
@@ -266,7 +264,7 @@ class Magi2BaseModel(BaseTransformerModel):
                 prepare_contiguous_group(self.transformer_weights.offload_main_group, weight_dict)
 
         # Load CUDA offload buffer templates BEFORE source blocks (CPU loading pops from weight_dict).
-        with self._device_ctx():
+        with self._device_slot_ctx():
             if self.transformer_weights.offload_mm_block_cuda_buffers is not None:
                 self.transformer_weights.offload_mm_block_cuda_buffers.load(weight_dict)
             if self.transformer_weights.offload_main_block_cuda_buffers is not None:
@@ -282,8 +280,6 @@ class Magi2BaseModel(BaseTransformerModel):
                 _move_weight_module_to_device(self.post_weight, self.device)
             for idx in self.resident_block_indices:
                 _move_weight_module_to_device(self.transformer_weights.blocks[idx], self.device)
-                if self.dense_shards is not None:
-                    self.dense_shards.shard(idx, self.transformer_weights.blocks[idx])
 
     def _load_contiguous_streamed_block(
         self,
@@ -309,7 +305,7 @@ class Magi2BaseModel(BaseTransformerModel):
             if block_idx != template_idx:
                 raise RuntimeError(f"Expected first streamed offloaded {family} block to be template blocks.{template_idx}, got blocks.{block_idx}")
             family_layouts[family] = plan.layout
-            with self._device_ctx():
+            with self._device_slot_ctx():
                 for slot in device_slots:
                     slot_plan = BlockLoadPlan(slot, metadata, unit_dict.keys(), device_buffer=True, layout=plan.layout)
                     slot_plan.load(slot, unit_dict)
@@ -317,6 +313,12 @@ class Magi2BaseModel(BaseTransformerModel):
             raise ValueError(f"Contiguous {family} block {block_idx} layout differs from template block {template_idx}")
 
         plan.load(block, unit_dict)
+
+    def _load_streamed_block(self, block_idx, unit_dict):
+        self.transformer_weights.blocks[block_idx].load(unit_dict)
+
+    def _checkpoint_adapter(self):
+        return None
 
     def _load_from_checkpoint_streaming(self) -> None:
         load_device = self.device if (not self._initially_on_cpu or self._use_hybrid) else torch.device("cpu")
@@ -343,6 +345,9 @@ class Magi2BaseModel(BaseTransformerModel):
             pin_cpu=self.pin_cpu_weights,
             pin_expert_down_blocks=self.config.get("pin_expert_down_blocks", 0),
             max_workers=int(self.config.get("load_workers", 8)),
+            checkpoint_adapter=self._checkpoint_adapter(),
+            validate_unit=self._validate_checkpoint_unit,
+            pin_host_unit=self._pin_host_unit,
         ):
             if uname == "pre_adapter":
                 self.pre_weight.load(unit_dict)
@@ -370,14 +375,12 @@ class Magi2BaseModel(BaseTransformerModel):
                         family_layouts=family_layouts,
                     )
                 else:
-                    with self._device_ctx():
+                    with self._device_slot_ctx():
                         if block_idx == mm_template and self.transformer_weights.offload_mm_block_cuda_buffers is not None:
                             self.transformer_weights.offload_mm_block_cuda_buffers.load(unit_dict)
                         if block_idx == main_template and self.transformer_weights.offload_main_block_cuda_buffers is not None:
                             self.transformer_weights.offload_main_block_cuda_buffers.load(unit_dict)
-                    self.transformer_weights.blocks[block_idx].load(unit_dict)
-                    if self.dense_shards is not None and block_idx in self.resident_block_indices:
-                        self.dense_shards.shard(block_idx, self.transformer_weights.blocks[block_idx])
+                    self._load_streamed_block(block_idx, unit_dict)
             del unit_dict
 
         if self.cpu_offload_block_contiguous:
@@ -451,8 +454,8 @@ class Magi2BaseModel(BaseTransformerModel):
         clear_magi2_runtime_caches()
         if self.transformer_infer is not None:
             self.transformer_infer.close()
-        if self.dense_shards is not None:
-            self.dense_shards.close()
+            if getattr(getattr(self, "scheduler", None), "transformer_infer", None) is self.transformer_infer:
+                self.scheduler.transformer_infer = None
         self.close_numa_cpu_weights()
         self.close_shared_cpu_weights()
 

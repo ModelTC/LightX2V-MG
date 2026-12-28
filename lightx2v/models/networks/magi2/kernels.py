@@ -15,11 +15,10 @@ from loguru import logger
 from torch.utils.weak import WeakTensorKeyDictionary
 
 from lightx2v.utils.parallel import is_main_process
+from lightx2v_platform.ops.magi2 import get_extension, select_kernel
 from lightx2v_platform.ops.mm import w8a8
 
 from . import sage2_dispatch
-from .metax import metax_moe_chunk_size, validate_metax_moe_inputs
-from .parallel import start_mesh_exchange
 
 try:
     from triton.experimental import gluon
@@ -60,13 +59,17 @@ SWIGLU7_ALPHA = 1.702
 SWIGLU7_LIMIT = 7.0
 ROUTE_NORM_EPS = 1e-12
 
+_is_capturing = select_kernel(torch.cuda.is_current_stream_capturing, "is_current_stream_capturing")
+_mhc_triton_device = get_extension("kernels", "mhc_triton_device")
+_clone_mhc_views = get_extension("kernels", "clone_mhc_views", False)
+
 
 # ---------------------------------------------------------------------------
 # 1. Process Group & Runtime Cache Helpers
 # ---------------------------------------------------------------------------
 
 _PG_REGISTRY: dict[int, dist.ProcessGroup] = {}
-_PG_TO_KEY: dict[int, int] = {}
+_PG_TO_KEY: dict[tuple[int, str], int] = {}
 _STAGING_BUFFER_CACHE: dict[tuple, torch.Tensor] = {}
 _NUM_SMS_CACHE: dict[int, int] = {}
 _TRITON_ALLOC_SET = False
@@ -78,11 +81,11 @@ _V2_MHC_W_PAD_CACHE = WeakTensorKeyDictionary()
 _QKV_G_FUSED_CACHE = WeakTensorKeyDictionary()
 
 
-def register_process_group(group: dist.ProcessGroup | None) -> int:
+def register_process_group(group: dist.ProcessGroup | None, *, transport: str = "flat") -> int:
     """Register a ProcessGroup and return a stable integer key for custom_op args."""
     if group is None:
         return 0
-    obj_id = id(group)
+    obj_id = (id(group), transport)
     if obj_id in _PG_TO_KEY:
         return _PG_TO_KEY[obj_id]
     key = len(_PG_REGISTRY) + 1
@@ -176,15 +179,18 @@ def _swiglu7_interleaved_kernel(x_ptr, out_ptr, n_rows, half_cols: tl.constexpr,
     tl.store(out_ptr + row * half_cols + offs, val.to(out_ptr.dtype.element_ty), mask=mask)
 
 
+def _swiglu7_interleaved_torch(x: torch.Tensor) -> torch.Tensor:
+    xf = x.float()
+    gate = xf[..., ::2].clamp(max=SWIGLU7_LIMIT)
+    up = xf[..., 1::2].clamp(min=-SWIGLU7_LIMIT, max=SWIGLU7_LIMIT)
+    return (gate * torch.sigmoid(SWIGLU7_ALPHA * gate) * (up + 1.0)).to(x.dtype)
+
+
 @torch.library.custom_op("lightx2v::magi2_swiglu7_interleaved", mutates_args=())
+@select_kernel
 def magi2_swiglu7_interleaved_op(x: torch.Tensor) -> torch.Tensor:
     if not x.is_cuda or x.numel() == 0:
-        dtype = x.dtype
-        xf = x.float()
-        gate, up = xf[..., ::2], xf[..., 1::2]
-        gate = gate.clamp(max=SWIGLU7_LIMIT)
-        up = up.clamp(min=-SWIGLU7_LIMIT, max=SWIGLU7_LIMIT)
-        return (gate * torch.sigmoid(SWIGLU7_ALPHA * gate) * (up + 1.0)).to(dtype)
+        return _swiglu7_interleaved_torch(x)
     if not x.is_contiguous():
         x = x.contiguous()
     out_shape = (*x.shape[:-1], x.shape[-1] // 2)
@@ -318,6 +324,7 @@ def magi2_split_bf16x3(w: torch.Tensor) -> torch.Tensor:
     return torch.stack([hi, mid, lo]).contiguous()
 
 
+@select_kernel
 def get_gate_bf16x3(gate_fp32: torch.Tensor) -> torch.Tensor:
     """Return cached BF16x3 decomposition of an FP32 router gate parameter."""
     try:
@@ -326,7 +333,7 @@ def get_gate_bf16x3(gate_fp32: torch.Tensor) -> torch.Tensor:
         ver = 0
     key = (gate_fp32.data_ptr(), ver, tuple(gate_fp32.shape), gate_fp32.device)
     # Offload overwrites slot weights. Capture the conversion itself on every replay.
-    capturing = torch.cuda.is_current_stream_capturing()
+    capturing = _is_capturing()
     cached = _GATE_BF16X3_CACHE.get(gate_fp32)
     if not capturing and cached is not None and cached[0] == key:
         return cached[1]
@@ -1057,62 +1064,19 @@ def _ranked_projections(a, a_scale, w13, w13_scale, w2, w2_scale, blk_e, npp, y,
     )
 
 
-def _mh_moe_torch_route(
-    tokens: torch.Tensor,
-    gate: torch.Tensor,
-    expert_bias: torch.Tensor,
-    top_k: int,
-    route_scale: float,
-    route_norm: bool,
-    score_func: str,
-    num_heads: int,
-    num_experts: int,
-    *,
-    min_bmm_rows: int = 0,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    num_tokens, _, head_dim = tokens.shape
+def _route_tokens_torch(tokens, gate, expert_bias, top_k, route_scale, route_norm, score_func, num_heads, num_experts, reference_precision=False):
+    """Route unquantized tokens in FP32, using the bias only for expert selection."""
     per_head = tokens.float().transpose(0, 1)
-    gate_t = gate.view(num_heads, num_experts, head_dim).transpose(1, 2).float()
-    # used for metax_mctlass_moe to avoid BMM variation on short tails.
-    if num_tokens < min_bmm_rows:
-        per_head = F.pad(per_head, (0, 0, 0, min_bmm_rows - num_tokens))
-    logits = torch.bmm(per_head, gate_t)[:, :num_tokens]
+    gate_t = gate.view(num_heads, num_experts, tokens.shape[2]).transpose(1, 2).float()
+    logits = torch.bmm(per_head, gate_t)
     scores = F.softmax(logits, dim=-1) if score_func == "softmax" else logits.sigmoid()
     biased = scores + expert_bias.view(num_heads, 1, num_experts)
-    topk_ids = torch.topk(biased, k=top_k, dim=-1, sorted=False)[1]
+    topk_ids = torch.topk(biased, k=top_k, dim=-1, sorted=reference_precision)[1]
     topk_weights = scores.gather(-1, topk_ids)
+    del per_head, gate_t, logits, scores, biased
     if route_norm and top_k > 1:
         topk_weights = F.normalize(topk_weights, p=1, dim=-1, eps=ROUTE_NORM_EPS)
-    return topk_ids, topk_weights * route_scale
-
-
-def _run_metax_mctlass_moe(
-    tokens: torch.Tensor,
-    gate: torch.Tensor,
-    expert_bias: torch.Tensor,
-    w13: torch.Tensor,
-    w2: torch.Tensor,
-    top_k: int,
-    route_scale: float,
-    route_norm: bool,
-) -> torch.Tensor:
-    from lightx2v.utils.registry_factory import FUSED_MOE_REGISTER
-
-    if "metax_mctlass_moe" not in FUSED_MOE_REGISTER:
-        raise RuntimeError("MAGI-2 metax_mctlass_moe requires PLATFORM=metax_cuda")
-    num_experts = w13.shape[0]
-    gemm = FUSED_MOE_REGISTER["metax_mctlass_moe"].get_grouped_gemm(tokens.device, num_experts)
-    out = torch.empty_like(tokens)
-    chunk_size = metax_moe_chunk_size(w13, top_k)
-    for start in range(0, tokens.shape[0], chunk_size):
-        chunk = tokens[start : start + chunk_size].contiguous()
-        # Avoid run-to-run FP32 BMM variation on short C500 tails. Only real rows reach top-k.
-        ids, weights = _mh_moe_torch_route(chunk, gate, expert_bias, top_k, route_scale, route_norm, "sigmoid", 1, num_experts, min_bmm_rows=256)
-        # Apply routing weights after the second BF16 GEMM to preserve MAGI-2's original FP32 weighted sum over the top-k experts.
-        y = gemm.run_experts(chunk[:, 0], ids[0].int(), weights[0], w13, w2, activation=swiglu7_interleaved, mul_routed_weight=False)
-        out[start : start + chunk_size, 0] = (y.float() * weights[0].unsqueeze(-1)).sum(dim=1)
-        del y
-    return out
+    return topk_ids, (topk_weights * route_scale).contiguous()
 
 
 def _mh_moe_torch_fallback(
@@ -1129,7 +1093,7 @@ def _mh_moe_torch_fallback(
     num_experts: int,
 ) -> torch.Tensor:
     num_tokens, _, head_dim = tokens.shape
-    topk_ids, topk_weights = _mh_moe_torch_route(tokens, gate, expert_bias, top_k, route_scale, route_norm, score_func, num_heads, num_experts)
+    topk_ids, topk_weights = _route_tokens_torch(tokens, gate, expert_bias, top_k, route_scale, route_norm, score_func, num_heads, num_experts)
 
     out = torch.zeros((num_heads, num_tokens, head_dim), dtype=torch.float32, device=tokens.device)
     for h in range(num_heads):
@@ -1140,8 +1104,7 @@ def _mh_moe_torch_fallback(
         w2_h = w2[h * num_experts : (h + 1) * num_experts]
         flat_ids = h_ids.reshape(-1)
         order = torch.argsort(flat_ids, stable=True)
-        sorted_ids = flat_ids[order]
-        counts = torch.bincount(sorted_ids, minlength=num_experts).tolist()
+        counts = torch.bincount(flat_ids, minlength=num_experts).tolist()
         tok_idx = order // top_k
         gathered = h_tok.index_select(0, tok_idx).bfloat16()
         splits = torch.split(gathered, counts, dim=0)
@@ -1151,10 +1114,7 @@ def _mh_moe_torch_fallback(
                 res_chunks.append(chunk)
                 continue
             gu = F.linear(chunk, w13_h[e_idx].bfloat16()).float()
-            g, u = gu[..., ::2], gu[..., 1::2]
-            g = g.clamp(max=SWIGLU7_LIMIT)
-            u = u.clamp(min=-SWIGLU7_LIMIT, max=SWIGLU7_LIMIT)
-            act = (g * torch.sigmoid(SWIGLU7_ALPHA * g) * (u + 1.0)).bfloat16()
+            act = _swiglu7_interleaved_torch(gu).bfloat16()
             res_chunks.append(F.linear(act, w2_h[e_idx].bfloat16()))
         y_sorted = torch.cat(res_chunks, dim=0)
         y_orig = torch.empty_like(y_sorted)
@@ -1165,6 +1125,7 @@ def _mh_moe_torch_fallback(
 
 
 @torch.library.custom_op("lightx2v::magi2_mh_moe_ranked", mutates_args=())
+@select_kernel
 def magi2_mh_moe_ranked_op(
     tokens: torch.Tensor,
     gate3: torch.Tensor,
@@ -1181,7 +1142,7 @@ def magi2_mh_moe_ranked_op(
     w13_scale: torch.Tensor | None = None,
     w2_scale: torch.Tensor | None = None,
     activation_qmax: float | None = None,
-    moe_backend: str = "auto",
+    reference_precision: bool = False,
 ) -> torch.Tensor:
     head_dim = tokens.shape[2]
     inter = w13.shape[1] // 2
@@ -1203,9 +1164,6 @@ def magi2_mh_moe_ranked_op(
             raise ValueError("MAGI-2 FP8 expert weights do not match the local router shard")
         if head_dim % 128 or inter % 128:
             raise ValueError("MAGI-2 FP8 expert dimensions must be multiples of 128")
-    if moe_backend == "metax_mctlass_moe":
-        validate_metax_moe_inputs(tokens, w13, w2, top_k, score_func, num_heads, num_experts)
-        return _run_metax_mctlass_moe(tokens, gate_fp32, expert_bias, w13, w2, top_k, route_scale, route_norm)
     if tokens.is_cuda and tokens.dtype == torch.bfloat16 and score_func == "sigmoid" and magi2_moe_ranked_supported(tokens.device, head_dim, inter):
         n_tok, h_local, _ = tokens.shape
         # Keep the routing chunk size identical across dtypes to limit scratch memory.
@@ -1250,7 +1208,7 @@ def _magi2_mh_moe_ranked_fake(
     w13_scale: torch.Tensor | None = None,
     w2_scale: torch.Tensor | None = None,
     activation_qmax: float | None = None,
-    moe_backend: str = "auto",
+    reference_precision: bool = False,
 ) -> torch.Tensor:
     return torch.empty_like(tokens)
 
@@ -1271,6 +1229,26 @@ def magi2_fp8_split_op(h: torch.Tensor, weight: torch.Tensor, scale: torch.Tenso
 def _magi2_fp8_split_fake(h, weight, scale, bias, qmax):
     scale_shape = (h.shape[0], 1) if qmax is None else (h.shape[0],)
     return h.new_empty((h.shape[0], weight.shape[1])), h.new_empty(h.shape, dtype=torch.float8_e4m3fn), h.new_empty(scale_shape, dtype=torch.float32)
+
+
+@lru_cache(maxsize=None)
+def get_ep_exchange(group_key: int):
+    """Resolve the transport once per group, outside the chunk loop."""
+    resolve = get_extension("kernels", "get_ep_exchange")
+    if resolve is not None:
+        exchange = resolve(group_key)
+        if exchange is not None:
+            return exchange
+    from lightx2v.common.ops.attn.ulysses_a2a_quant import start_exchange
+
+    return start_exchange
+
+
+def combine_moe_outputs(routed: torch.Tensor, shared: torch.Tensor, specific: torch.Tensor, *, shared_first: bool) -> torch.Tensor:
+    # Addition is not associative in BF16. SandAI sums both shared branches first.
+    if shared_first:
+        return routed + (shared + specific)
+    return routed + shared + specific
 
 
 @torch.library.custom_op("lightx2v::magi2_ep_moe_overlapped", mutates_args=())
@@ -1308,9 +1286,7 @@ def magi2_ep_moe_overlapped_op(
     xq: torch.Tensor | None = None,
     xs: torch.Tensor | None = None,
     ep_chunk_size: int | None = None,
-    moe_backend: str = "auto",
-    ep_ulysses_key: int = 0,
-    ep_kv_key: int = 0,
+    reference_precision: bool = False,
 ) -> torch.Tensor:
     ep_group = _get_process_group(ep_group_key)
     ep_size = 1 if ep_group is None else dist.get_world_size(ep_group)
@@ -1321,7 +1297,7 @@ def magi2_ep_moe_overlapped_op(
 
     def _routed(owned: torch.Tensor) -> torch.Tensor:
         return magi2_mh_moe_ranked_op(
-            owned, gate3, gate_fp32, expert_bias, w13, w2, top_k, route_scale, route_norm, score_func, local_num_heads, num_experts, w13_scale, w2_scale, activation_qmax, moe_backend
+            owned, gate3, gate_fp32, expert_bias, w13, w2, top_k, route_scale, route_norm, score_func, local_num_heads, num_experts, w13_scale, w2_scale, activation_qmax, reference_precision
         )
 
     def _merge(x: torch.Tensor) -> torch.Tensor:
@@ -1364,21 +1340,18 @@ def magi2_ep_moe_overlapped_op(
 
     if ep_size == 1:
         owned = moe_in.view(num_tokens, local_num_heads, head_dim)
+        # Keep the first sum before the next projection on the default path.
+        if reference_precision:
+            return _merge(_routed(owned).reshape(num_tokens, moe_hidden)) + (_shared() + _run_per_modality_shared())
         return _merge(_routed(owned).reshape(num_tokens, moe_hidden)) + _shared() + _run_per_modality_shared()
-
-    if ep_ulysses_key:
-        row, col = _get_process_group(ep_ulysses_key), _get_process_group(ep_kv_key)
-
-        def start_exchange(send, group, scheme, *, target=None):
-            return start_mesh_exchange(send, row, col, target=target)
-    else:
-        from lightx2v.common.ops.attn.ulysses_a2a_quant import start_exchange
 
     # Decode return traffic directly into token-major slices, ready for merge.
     heads = moe_in.view(num_tokens, ep_size, local_num_heads, head_dim)
     full = torch.empty_like(heads)
     chunk = (ep_chunk_size or num_tokens) if overlap_ep else num_tokens
     chunks = heads.split(chunk)
+
+    start_exchange = get_ep_exchange(ep_group_key)
 
     def dispatch(part):
         return start_exchange(part.transpose(0, 1), ep_group, ep_quant_scheme)
@@ -1407,6 +1380,8 @@ def magi2_ep_moe_overlapped_op(
     finish()
     if not overlap_ep:
         per_mod = _run_per_modality_shared()
+    if reference_precision:
+        return _merge(full.view(num_tokens, moe_hidden)) + (agnostic + per_mod)
     return _merge(full.view(num_tokens, moe_hidden)) + agnostic + per_mod
 
 
@@ -1445,9 +1420,7 @@ def _magi2_ep_moe_overlapped_fake(
     xq: torch.Tensor | None = None,
     xs: torch.Tensor | None = None,
     ep_chunk_size: int | None = None,
-    moe_backend: str = "auto",
-    ep_ulysses_key: int = 0,
-    ep_kv_key: int = 0,
+    reference_precision: bool = False,
 ) -> torch.Tensor:
     return torch.empty_like(h_norm)
 
@@ -1676,6 +1649,8 @@ def magi2_mhc_pre_norm_fused_op(
         else:
             w2 = out_norm_weight.float().view(out_num_modality, hidden).index_select(0, modality_ids)
             x_norm = (xf * w2).to(streams.dtype)
+        if _clone_mhc_views:
+            h_post, h_res = h_post.clone(), h_res.clone()
         return x_norm, h_post, h_res.view(tokens, num_stream, num_stream)
 
     if not streams.is_contiguous():
@@ -1956,7 +1931,7 @@ def _get_v2_mhc_w_pad(proj_weight: torch.Tensor, num_modality: int) -> tuple[tor
         ver = 0
     key = (proj_weight.data_ptr(), ver, num_modality, proj_weight.device)
     # Offload overwrites slot weights. Capture the conversion itself on every replay.
-    capturing = torch.cuda.is_current_stream_capturing()
+    capturing = _is_capturing()
     cached = _V2_MHC_W_PAD_CACHE.get(proj_weight)
     if not capturing and cached is not None and cached[0] == key:
         return cached[1]
@@ -1988,7 +1963,7 @@ def magi2_v2_mhc_pre_norm_fused_op(
     tokens, num_stream, hidden = streams.shape
     k_dim = num_stream * hidden
     block_c = triton.next_power_of_2(hidden)
-    if not streams.is_cuda or num_stream != 4 or k_dim % 128 or streams.dtype != torch.bfloat16 or block_c > 8192:
+    if not (streams.is_cuda or streams.device.type == _mhc_triton_device) or num_stream != 4 or k_dim % 128 or streams.dtype != torch.bfloat16 or block_c > 8192:
         flat = streams.reshape(tokens, k_dim).float()
         rms = flat * torch.rsqrt(flat.pow(2).mean(-1, keepdim=True) + mhc_eps)
         n_cols = proj_weight.shape[0] // mhc_num_modality
@@ -2009,6 +1984,8 @@ def magi2_v2_mhc_pre_norm_fused_op(
         else:
             w2 = out_norm_weight.float().view(out_num_modality, hidden).index_select(0, modality_ids)
             x_norm = (xf * w2).to(streams.dtype)
+        if _clone_mhc_views:
+            h_post, h_res = h_post.clone(), h_res.clone()
         return x_norm, h_post, h_res.view(tokens, num_stream, num_stream)
 
     if not streams.is_contiguous():
@@ -2111,7 +2088,7 @@ def magi2_v2_mhc_sinkhorn_mix_output_op(
 def mix_residual_streams(streams, block_out, h_post, h_res, sinkhorn_iters, eps, *, inplace=False):
     # One program reads all four streams for its own token and channel tile before writing.
     tokens, num_stream, hidden = streams.shape
-    if not streams.is_cuda or num_stream != 4:
+    if not (streams.is_cuda or streams.device.type == _mhc_triton_device) or num_stream != 4:
         post = (2.0 * torch.sigmoid(h_post.float())).to(streams.dtype).float()
         m = torch.softmax(h_res.float().view(tokens, num_stream, num_stream), dim=-1) + eps
         for _ in range(sinkhorn_iters):
@@ -2206,7 +2183,9 @@ def _magi2_qkvg_linear_fake(
     return x.new_empty((*x.shape[:-1], qkv_weight.shape[0] + g_weight.shape[0]), dtype=qkv_weight.dtype)
 
 
-def _sp_exchange(send, group, quant_scheme):
+def _sp_exchange(send, group, quant_scheme, exchange=None):
+    if exchange is not None:
+        return exchange.start(send)()
     if quant_scheme:
         from lightx2v.common.ops.attn.ulysses_a2a_quant import quantized_all_to_all
 
@@ -2222,34 +2201,38 @@ def _ulysses_packed_qkv_a2a(
     v: torch.Tensor,
     sp_group: dist.ProcessGroup,
     quant_scheme: str | None = None,
+    exchange=None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """All-to-all packed Q/K/V `[S_local, H, D] -> [S_full, H_local, D]` using one collective."""
     sp_size = dist.get_world_size(sp_group)
     seq_local, num_q, head_dim = q.shape
     _, num_kv, _ = k.shape
     local_q = num_q // sp_size
-    local_kv = num_kv // sp_size
+    local_kv = max(1, num_kv // sp_size)
     total_local_heads = local_q + 2 * local_kv
 
     send_buf = q.new_empty((sp_size, seq_local, total_local_heads, head_dim))
     send_buf[:, :, :local_q, :].copy_(q.view(seq_local, sp_size, local_q, head_dim).permute(1, 0, 2, 3))
-    send_buf[:, :, local_q : local_q + local_kv, :].copy_(k.view(seq_local, sp_size, local_kv, head_dim).permute(1, 0, 2, 3))
-    send_buf[:, :, local_q + local_kv :, :].copy_(v.view(seq_local, sp_size, local_kv, head_dim).permute(1, 0, 2, 3))
+    # Broadcast GQA K/V over adjacent ranks sharing one head, directly into the send buffer.
+    kv_groups = min(sp_size, num_kv)
+    grouped = send_buf.view(kv_groups, sp_size // kv_groups, seq_local, total_local_heads, head_dim)
+    grouped[:, :, :, local_q : local_q + local_kv].copy_(k.view(seq_local, kv_groups, local_kv, head_dim).transpose(0, 1).unsqueeze(1))
+    grouped[:, :, :, local_q + local_kv :].copy_(v.view(seq_local, kv_groups, local_kv, head_dim).transpose(0, 1).unsqueeze(1))
 
-    recv_buf = _sp_exchange(send_buf, sp_group, quant_scheme)
+    recv_buf = _sp_exchange(send_buf, sp_group, quant_scheme, exchange)
     del send_buf
 
     flat = recv_buf.view(sp_size * seq_local, total_local_heads, head_dim)
     return flat[:, :local_q, :].contiguous(), flat[:, local_q : local_q + local_kv, :].contiguous(), flat[:, local_q + local_kv :, :].contiguous()
 
 
-def _ulysses_out_a2a(out: torch.Tensor, sp_group: dist.ProcessGroup, quant_scheme: str | None = None) -> torch.Tensor:
+def _ulysses_out_a2a(out: torch.Tensor, sp_group: dist.ProcessGroup, quant_scheme: str | None = None, exchange=None) -> torch.Tensor:
     """All-to-all attention output `[S_full, H_local, D] -> [S_local, H, D]`."""
     sp_size = dist.get_world_size(sp_group)
     seq_full, local_h, head_dim = out.shape
     seq_local = seq_full // sp_size
     send_buf = out.view(sp_size, seq_local, local_h, head_dim).contiguous()
-    recv_buf = _sp_exchange(send_buf, sp_group, quant_scheme)
+    recv_buf = _sp_exchange(send_buf, sp_group, quant_scheme, exchange)
     return recv_buf.permute(1, 0, 2, 3).contiguous().view(seq_local, sp_size * local_h, head_dim)
 
 
@@ -2281,22 +2264,29 @@ def _qknorm_rope_pack_kernel(
     local_heads: tl.constexpr = local_q + 2 * local_kv
     HALF_ROT: tl.constexpr = ROT_D // 2
 
+    # One program per transmitted head. Consecutive KV lanes read
+    # the same source head on SP16, without expanding the projection.
+    sent_kv: tl.constexpr = sp_size * local_kv
+    src_h = h
+    if sp_size > num_kv:
+        src_h = tl.where(h < num_q, h, num_q + (h - num_q) // (sp_size // num_kv))
+
     if h < num_q:
         sp_r = h // local_q
         dest_h = h % local_q
-    elif h < num_q + num_kv:
+    elif h < num_q + sent_kv:
         hk = h - num_q
         sp_r = hk // local_kv
         dest_h = local_q + (hk % local_kv)
     else:
-        hv = h - num_q - num_kv
+        hv = h - num_q - sent_kv
         sp_r = hv // local_kv
         dest_h = local_q + local_kv + (hv % local_kv)
 
-    src_base = t * qkv_stride_t + h * D
+    src_base = t * qkv_stride_t + src_h * D
     dst_base = ((sp_r * T + t) * local_heads + dest_h) * D
 
-    if h >= num_q + num_kv:
+    if src_h >= num_q + num_kv:
         d_full = tl.arange(0, D)
         val = tl.load(qkv_ptr + src_base[:, None] + d_full[None, :], mask=tmask[:, None])
         tl.store(out_ptr + dst_base[:, None] + d_full[None, :], val, mask=tmask[:, None])
@@ -2440,10 +2430,10 @@ def _pack_sp_heads(qkv, q_norm_w, k_norm_w, rope, modality_ids, num_modality, nu
     seq_local = qkv.size(0)
     rot_d = rope.size(-1)
     local_q = num_q // sp_size
-    local_kv = num_kv // sp_size
+    local_kv = max(1, num_kv // sp_size)
     total_local_heads = local_q + 2 * local_kv
     send_buf = qkv.new_empty((sp_size, seq_local, total_local_heads, head_dim))
-    _qknorm_rope_pack_kernel[(num_q + 2 * num_kv, triton.cdiv(seq_local, 16))](
+    _qknorm_rope_pack_kernel[(sp_size * total_local_heads, triton.cdiv(seq_local, 16))](
         qkv,
         q_norm_w.contiguous(),
         k_norm_w.contiguous(),
@@ -2480,6 +2470,7 @@ def _fused_qknorm_rope_sp_prep(
     eps: float,
     sp_group: dist.ProcessGroup | None,
     quant_scheme: str | None = None,
+    exchange=None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     sp_size = 1 if sp_group is None else dist.get_world_size(sp_group)
     seq_local = qkv.shape[0]
@@ -2487,17 +2478,17 @@ def _fused_qknorm_rope_sp_prep(
     if not qkv.is_cuda or head_dim != 128 or rot_d % 2 != 0 or rot_d // 2 > 64 or head_dim - rot_d < 0 or head_dim - rot_d > 64:
         q, k, v = _qknorm_rope_pack_torch_fallback(qkv, q_norm_w, k_norm_w, rope, modality_ids, num_modality, num_q, num_kv, head_dim, eps, qkv.dtype)
         if sp_size > 1 and sp_group is not None:
-            return _ulysses_packed_qkv_a2a(q, k, v, sp_group, quant_scheme)
+            return _ulysses_packed_qkv_a2a(q, k, v, sp_group, quant_scheme, exchange)
         return q, k, v
 
     if qkv.stride(1) != 1:
         qkv = qkv.contiguous()
     local_q = num_q // sp_size
-    local_kv = num_kv // sp_size
+    local_kv = max(1, num_kv // sp_size)
     total_local_heads = local_q + 2 * local_kv
     send_buf = _pack_sp_heads(qkv, q_norm_w, k_norm_w, rope, modality_ids, num_modality, num_q, num_kv, head_dim, eps, sp_size)
     if sp_size > 1 and sp_group is not None:
-        recv_buf = _sp_exchange(send_buf, sp_group, quant_scheme)
+        recv_buf = _sp_exchange(send_buf, sp_group, quant_scheme, exchange)
     else:
         recv_buf = send_buf
     del send_buf
@@ -2528,20 +2519,21 @@ def _fused_sp_out_gate(
     gate: torch.Tensor,
     sp_group: dist.ProcessGroup | None,
     quant_scheme: str | None = None,
+    exchange=None,
 ) -> torch.Tensor:
     seq_full, local_h, head_dim = out.shape
     sp_size = 1 if sp_group is None else dist.get_world_size(sp_group)
     seq_local = seq_full // sp_size
     if not out.is_cuda or head_dim != 128:
         if sp_size > 1 and sp_group is not None:
-            out = _ulysses_out_a2a(out, sp_group, quant_scheme)
+            out = _ulysses_out_a2a(out, sp_group, quant_scheme, exchange)
         return (out.float() * torch.sigmoid(gate.float()).unsqueeze(-1)).to(out.dtype).reshape(seq_local, sp_size * local_h * head_dim)
 
     if gate.stride(1) != 1:
         gate = gate.contiguous()
     if sp_size > 1 and sp_group is not None:
         send_buf = out.view(sp_size, seq_local, local_h, head_dim).contiguous()
-        recv_buf = _sp_exchange(send_buf, sp_group, quant_scheme)
+        recv_buf = _sp_exchange(send_buf, sp_group, quant_scheme, exchange)
     else:
         recv_buf = out.view(1, seq_local, local_h, head_dim).contiguous()
     return _gate_received(recv_buf, gate)
@@ -2607,13 +2599,18 @@ def _run_fa_with_sinks(
         return out_raw
 
     _warn_fa3_fallback()
+    return _reference_attention_with_sinks(q, k, v, sinks_local, used, used, softmax_scale)
+
+
+def _reference_attention_with_sinks(q, k, v, sinks_local, used, used_kv, softmax_scale):
+    total_tokens, num_heads, head_dim = q.shape
     out = q.new_zeros(total_tokens, num_heads, head_dim)
     repeat = num_heads // k.shape[1]
-    k_seg = k[:used].repeat_interleave(repeat, dim=1) if repeat > 1 else k[:used]
-    v_seg = v[:used].repeat_interleave(repeat, dim=1) if repeat > 1 else v[:used]
+    k_seg = k[:used_kv].repeat_interleave(repeat, dim=1) if repeat > 1 else k[:used_kv]
+    v_seg = v[:used_kv].repeat_interleave(repeat, dim=1) if repeat > 1 else v[:used_kv]
     # Bound the reference path's score buffer for long sequences.
     k_seg, v_seg = k_seg.float(), v_seg.float()
-    query_rows = max(1, (16 * 1024 * 1024) // (num_heads * used))
+    query_rows = max(1, (16 * 1024 * 1024) // (num_heads * used_kv))
     for start in range(0, used, query_rows):
         stop = min(start + query_rows, used)
         logits = torch.einsum("qhd,khd->hqk", q[start:stop].float(), k_seg) * softmax_scale
@@ -2749,50 +2746,7 @@ def _pipelined_sp_attention(send, gate, sinks, used_tokens, scale, group, scheme
     return _gate_received(result, gate.contiguous())
 
 
-@lru_cache(maxsize=1)
-def get_magi2_metax_flash_attn2():
-    from lightx2v.utils.registry_factory import ATTN_WEIGHT_REGISTER
-
-    if "metax_flash_attn2" not in ATTN_WEIGHT_REGISTER:
-        raise RuntimeError("MAGI-2 metax_flash_attn2 requires PLATFORM=metax_cuda")
-    return ATTN_WEIGHT_REGISTER["metax_flash_attn2"]()
-
-
-def _run_metax_fa2_with_sinks(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    sinks_local: torch.Tensor | None,
-    used_tokens: int,
-    softmax_scale: float,
-    kv_group: dist.ProcessGroup | None,
-) -> torch.Tensor:
-    rows, heads, dim = q.shape
-    start = 0
-    if kv_group is not None:
-        # Gather before trimming: even a fully padded partition must participate.
-        start = dist.get_rank(kv_group) * rows
-        packed = torch.stack((k, v), dim=1)
-        full = _get_staging_buffer(("attn_kv", id(kv_group)), (2 * rows, *packed.shape[1:]), k.dtype, k.device)
-        dist.all_gather_into_tensor(full, packed, group=kv_group)
-        k, v = full.unbind(dim=1)
-
-    used_kv = used_tokens if 0 < used_tokens <= k.shape[0] else k.shape[0]
-    used_q = min(rows, max(0, used_kv - start))
-    if used_q == 0:
-        return torch.zeros_like(q)
-
-    out, lse = get_magi2_metax_flash_attn2().apply_with_lse(q[:used_q], k[:used_kv], v[:used_kv], softmax_scale=softmax_scale)
-    out = out.view(used_q, heads, dim)
-    if sinks_local is not None:
-        scale = torch.sigmoid(lse.float() - sinks_local.float())
-        out = (out.float() * scale.unsqueeze(-1)).to(q.dtype)
-    if used_q == rows:
-        return out
-    result = torch.empty_like(q)
-    result[:used_q].copy_(out)
-    result[used_q:].zero_()
-    return result
+_flash_with_sinks = select_kernel(_run_fa_with_sinks, "flash_with_sinks")
 
 
 @torch.library.custom_op("lightx2v::magi2_sink_attn_qkv", mutates_args=())
@@ -2819,7 +2773,6 @@ def magi2_sink_attn_qkv_op(
     sage2_load_balance: bool = True,
     sage2_sparsity: float = 0.8,
     sparse_blocks: torch.Tensor | None = None,
-    kv_group_key: int = 0,
 ) -> torch.Tensor:
     sp_group = _get_process_group(sp_group_key)
     sinks_arg = sinks_local if sinks_local.numel() > 0 else None
@@ -2830,9 +2783,7 @@ def magi2_sink_attn_qkv_op(
             return _pipelined_sp_attention(send, gate, sinks_arg, used_tokens, softmax_scale, sp_group, seq_p_quant_scheme, sp_head_chunk, scale_candidates)
     q, k, v = _fused_qknorm_rope_sp_prep(qkv, q_norm_w, k_norm_w, rope, modality_ids, num_modality, num_q, num_kv, head_dim, eps, sp_group, seq_p_quant_scheme)
     if attn_type == "flash_attn3":
-        out = _run_fa_with_sinks(q, k, v, sinks_arg, used_tokens, softmax_scale)
-    elif attn_type == "metax_flash_attn2":
-        out = _run_metax_fa2_with_sinks(q, k, v, sinks_arg, used_tokens, softmax_scale, _get_process_group(kv_group_key))
+        out = _flash_with_sinks(q, k, v, sinks_arg, used_tokens, softmax_scale)
     elif attn_type in ("sage_attn2", "sage_attn2_triton"):
         out = _run_sage_with_sinks(q, k, v, sinks_arg, used_tokens, softmax_scale, sp_group, use_triton=attn_type == "sage_attn2_triton", load_balance=sage2_load_balance)
     elif attn_type == "sage_attn2_sparse":
@@ -2872,7 +2823,6 @@ def _magi2_sink_attn_qkv_fake(
     sage2_load_balance: bool = True,
     sage2_sparsity: float = 0.8,
     sparse_blocks: torch.Tensor | None = None,
-    kv_group_key: int = 0,
 ) -> torch.Tensor:
     return qkv.new_empty((qkv.shape[0], num_q * head_dim))
 

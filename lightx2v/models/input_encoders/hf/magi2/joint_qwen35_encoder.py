@@ -8,7 +8,7 @@ import math
 import os
 import re
 import subprocess
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
@@ -41,6 +41,7 @@ from lightx2v.models.networks.magi2.references import (
 )
 from lightx2v.utils.parallel import get_rank_and_world_size
 from lightx2v_platform.base.global_var import AI_DEVICE
+from lightx2v_platform.ops.magi2 import get_extension
 
 torch_device_module = getattr(torch, AI_DEVICE)
 
@@ -180,7 +181,9 @@ class Magi2JointQwen35Encoder:
         cpu_offload: bool = True,
         pin_cpu_weights: bool = True,
         load_workers: int = 4,
+        text_cache_size: int = 0,
         quant_scheme: str | None = None,
+        host_group: dist.ProcessGroup | None = None,
     ) -> None:
         if quant_scheme not in (None, "fp8-triton", "fp8-f16-accum"):
             raise ValueError(f"Unsupported MAGI-2 text_encoder_quant_scheme: {quant_scheme}")
@@ -190,9 +193,12 @@ class Magi2JointQwen35Encoder:
         self.param_dtype = param_dtype
         self.cpu_offload = bool(cpu_offload)
         self.pin_cpu_weights = pin_cpu_weights
+        self.host_group = host_group
         rank, world_size = get_rank_and_world_size()
         self.is_distributed = world_size > 1
         self.is_src_rank = rank == 0
+        self.text_cache_size = text_cache_size
+        self._text_cache: OrderedDict[str, torch.Tensor] = OrderedDict()
 
         self.processor = None
         self.model: Qwen3_5Model | None = None
@@ -261,6 +267,7 @@ class Magi2JointQwen35Encoder:
             raise ValueError(f"Qwen3.5-27B missing {len(missing)} tensor(s), first: {missing[:8]}")
 
         target_device = torch.device("cpu") if self.cpu_offload else self.device
+        pin_weight = get_extension("weights", "pin_encoder_weight")
         for k in list(state.keys()):
             t = state.pop(k)
             if (k in fp8_weights) != (t.dtype == torch.float8_e4m3fn):
@@ -269,7 +276,7 @@ class Magi2JointQwen35Encoder:
             dtype = torch.float32 if k.endswith(".weight_scale") else self.param_dtype
             t = t.to(device=target_device, dtype=torch.float8_e4m3fn if k in fp8_weights else dtype)
             if self.cpu_offload and self.pin_cpu_weights and k.startswith("language_model.layers."):
-                t = t.pin_memory()
+                t = t.pin_memory() if pin_weight is None else pin_weight(self, t)
             state[k] = t
 
         model.load_state_dict(state, strict=True, assign=True)
@@ -534,7 +541,7 @@ class Magi2JointQwen35Encoder:
                 meta = [None, tuple(tensor.shape), tensor.dtype]
         else:
             meta = [None, None, None]
-        dist.broadcast_object_list(meta, src=0)
+        dist.broadcast_object_list(meta, src=0, group=self.host_group)
         err_msg, shape, dtype = meta
         if err_msg is not None:
             if error is not None:
@@ -554,7 +561,17 @@ class Magi2JointQwen35Encoder:
         error: Exception | None = None
         if self.is_src_rank:
             try:
-                raw = self._encode_rank0(prompt, groups or [])
+                # References may change in place. Cache only pure text and keep the broadcast on hits.
+                if groups or self.text_cache_size <= 0:
+                    raw = self._encode_rank0(prompt, groups or [])
+                elif prompt in self._text_cache:
+                    raw = self._text_cache[prompt]
+                    self._text_cache.move_to_end(prompt)
+                else:
+                    raw = self._encode_rank0(prompt, [])
+                    self._text_cache[prompt] = raw.detach().cpu()
+                    if len(self._text_cache) > self.text_cache_size:
+                        self._text_cache.popitem(last=False)
             except Exception as exc:
                 error = exc
         return self._broadcast_tensor(raw, error=error)

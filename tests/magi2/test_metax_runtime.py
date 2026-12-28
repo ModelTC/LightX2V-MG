@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Optional single-device checks. Run with PLATFORM=metax_cuda DTYPE=BF16."""
+"""MAGI-2 platform dispatch checks and optional single-device MetaX tests."""
 
+import importlib.util
 import json
 import os
 import tempfile
@@ -11,6 +12,86 @@ from unittest.mock import patch
 
 import torch
 import torch.nn.functional as F
+
+
+@unittest.skipUnless(
+    os.getenv("PLATFORM", "cuda") == "cuda" and (torch.cuda.is_available() or os.getenv("SKIP_PLATFORM_CHECK") == "1") and importlib.util.find_spec("triton"), "requires the CUDA platform and Triton"
+)
+class CudaIsolationTest(unittest.TestCase):
+    def test_native_dispatch(self):
+        from lightx2v.common.ops.attn.ulysses_a2a_quant import start_exchange
+        from lightx2v.models.networks.magi2 import kernels
+        from lightx2v.models.networks.magi2.model import Magi2BaseModel, Magi2Model, Magi2OffloadTransformerInfer, Magi2TransformerInfer
+        from lightx2v_platform.ops.magi2 import configure
+
+        self.assertIs(Magi2Model.__base__, Magi2BaseModel)
+        self.assertIs(Magi2OffloadTransformerInfer.run_block, Magi2TransformerInfer.run_block)
+        self.assertIs(kernels.get_ep_exchange(0), start_exchange)
+        self.assertEqual(kernels.get_gate_bf16x3.__module__, kernels.__name__)
+        with self.assertRaisesRegex(ValueError, "moe_backend"):
+            configure({"moe_backend": "metax_mctlass_moe"})
+
+
+@unittest.skipUnless(os.getenv("PLATFORM") == "metax_cuda" and (torch.cuda.is_available() or os.getenv("SKIP_PLATFORM_CHECK") == "1"), "requires the MetaX platform")
+class MetaXDispatchTest(unittest.TestCase):
+    def test_load_config(self):
+        from lightx2v.models.networks.magi2 import checkpoint_io
+        from lightx2v.models.networks.magi2.arch_config import Magi2ArchConfig
+        from lightx2v.models.runners.magi2.config import load_config
+
+        preset = Path(__file__).resolve().parents[2] / "configs/magi2/platforms/metax_c500/magi2_c500_16gpu_sp16_ep16_offload.json"
+        with tempfile.TemporaryDirectory() as root, patch.object(checkpoint_io, "resolve_magi2_arch_config", return_value=Magi2ArchConfig()):
+            for component in ("base", "text_encoder", "turbo_vae", "vae"):
+                (Path(root) / component).mkdir()
+            (Path(root) / "vae/Wan2.2_VAE.pth").touch()
+            config = load_config(dict(json.loads(preset.read_text()), model_path=root))
+            self.assertTrue(config["magi2_paired_kv"])
+            self.assertEqual(config["parallel"]["ep_size"], 16)
+            # The existing SP8 backends must still use the original attention group.
+            for backend in ("flash_attn3", "sage_attn2_sparse"):
+                with self.subTest(backend=backend):
+                    config = load_config({"model_path": root, "attn_type": backend, "parallel": {"seq_p_size": 8}})
+                    self.assertFalse(config["magi2_paired_kv"])
+                    self.assertEqual(config["parallel"]["ep_size"], 8)
+
+    @unittest.skipUnless(importlib.util.find_spec("triton"), "requires the MAGI-2 kernels")
+    def test_block_synchronization(self):
+        from lightx2v_platform.ops.magi2.metax_cuda.infer import MetaXOffloadTransformerInfer
+        from lightx2v_platform.ops.magi2.metax_cuda.model import C500OffloadTransformerInfer
+
+        for cfg, count in (({}, 0), ({"offload_sync_after_block": False}, 0), ({"offload_sync_after_block": True}, 1)):
+            with self.subTest(cfg=cfg), patch.object(MetaXOffloadTransformerInfer, "__init__", return_value=None):
+                net = C500OffloadTransformerInfer(cfg, None)
+                with patch.object(MetaXOffloadTransformerInfer, "run_block", return_value=42), patch.object(torch.cuda, "synchronize") as sync:
+                    self.assertEqual(net.run_block(0, None), 42)
+                    self.assertEqual(sync.call_count, count)
+
+    @unittest.skipUnless(importlib.util.find_spec("triton"), "requires the MAGI-2 kernels")
+    def test_backend_selection_does_not_leak(self):
+        from lightx2v.models.networks.magi2.arch_config import Magi2ArchConfig
+        from lightx2v_platform.ops.magi2.metax_cuda.infer import MetaXTransformerInfer
+        from lightx2v_platform.ops.magi2.metax_cuda.kernels import use_mctlass
+
+        def fail(*args):
+            self.assertTrue(use_mctlass.get())
+            raise RuntimeError("synthetic failure")
+
+        net = MetaXTransformerInfer({"moe_backend": "metax_mctlass_moe", "use_compile": False}, Magi2ArchConfig())
+        net.infer_func = fail
+        with self.assertRaisesRegex(RuntimeError, "synthetic"):
+            net.infer(None, None)
+        self.assertFalse(use_mctlass.get())
+
+    @unittest.skipUnless(importlib.util.find_spec("triton") and importlib.util.find_spec("av"), "requires MAGI-2 runner dependencies")
+    def test_turbo_compile_override(self):
+        from lightx2v.models.runners.magi2 import magi2_runner as runner
+
+        for options, expected in (({}, True), ({"vae_use_compile": False}, False), ({"use_compile": False, "vae_use_compile": True}, True)):
+            cfg = {"use_compile": True, "turbo_vae_ckpt": "", **options}
+            stub = SimpleNamespace(config=cfg, device=torch.device("cuda"), param_dtype=torch.bfloat16)
+            with self.subTest(options=options), patch.object(runner, "load_magi2_turbo_vae") as load:
+                runner.Magi2Runner._load_turbo_vae(stub)
+                self.assertIs(load.call_args.kwargs["use_compile"], expected)
 
 
 @unittest.skipUnless(os.getenv("PLATFORM") == "metax_cuda" and torch.cuda.is_available(), "requires a MetaX device")
@@ -31,59 +112,15 @@ class MetaXRuntimeTest(unittest.TestCase):
         self.assertTrue(actual.isfinite().all())
         self.assertLess(float((actual.float() - reference.float()).norm() / reference.float().norm()), limit)
 
-    def test_load_config(self):
-        from lightx2v.models.networks.magi2 import checkpoint_io
-        from lightx2v.models.networks.magi2.arch_config import Magi2ArchConfig
-        from lightx2v.models.runners.magi2.config import load_config
-
-        preset = Path(__file__).resolve().parents[2] / "configs/magi2/c500/magi2_c500_16gpu_sp16_ep16_offload.json"
-        with tempfile.TemporaryDirectory() as root, patch.object(checkpoint_io, "resolve_magi2_arch_config", return_value=Magi2ArchConfig()):
-            for component in ("base", "text_encoder", "turbo_vae", "vae"):
-                (Path(root) / component).mkdir()
-            (Path(root) / "vae/Wan2.2_VAE.pth").touch()
-            config = load_config(dict(json.loads(preset.read_text()), model_path=root))
-            self.assertTrue(config["magi2_paired_kv"])
-            self.assertEqual(config["parallel"]["ep_size"], 16)
-            # The existing SP8 backends must still use the original attention group.
-            for backend in ("flash_attn3", "sage_attn2_sparse"):
-                with self.subTest(backend=backend):
-                    config = load_config({"model_path": root, "attn_type": backend, "parallel": {"seq_p_size": 8}})
-                    self.assertFalse(config["magi2_paired_kv"])
-                    self.assertEqual(config["parallel"]["ep_size"], 8)
-
-    def test_block_synchronization(self):
-        from lightx2v.models.networks.magi2.infer.offload import transformer_infer as offload
-
-        for cfg, count in (({}, 0), ({"offload_sync_after_block": False}, 0), ({"offload_sync_after_block": True}, 1)):
-            with self.subTest(cfg=cfg), patch.object(offload.Magi2TransformerInfer, "__init__", return_value=None), patch.object(offload.Magi2OffloadTransformerInfer, "_init_offload_state"):
-                net = offload.Magi2OffloadTransformerInfer(cfg, None)
-                with patch.object(offload.Magi2TransformerInfer, "run_block", return_value=42), patch.object(offload.torch_device_module, "synchronize") as sync:
-                    self.assertEqual(net.run_block(0, None), 42)
-                    self.assertEqual(sync.call_count, count)
-
-    def test_turbo_compile_override(self):
-        from lightx2v.models.runners.magi2 import magi2_runner as runner
-
-        for options, expected in (({}, True), ({"vae_use_compile": False}, False), ({"use_compile": False, "vae_use_compile": True}, True)):
-            cfg = {"use_compile": True, "base_ckpt": "", "text_encoder_ckpt": "", "video_vae_ckpt": "", "turbo_vae_ckpt": "", **options}
-            stub = SimpleNamespace(config=cfg, device=torch.device("cuda"), param_dtype=torch.bfloat16, sp_group=None, ep_group=None, _is_video_decode_rank=True)
-            with (
-                self.subTest(options=options),
-                patch.object(runner, "Magi2Model"),
-                patch.object(runner, "Magi2JointQwen35Encoder"),
-                patch.object(runner, "Magi2WanImageVAE"),
-                patch.object(runner, "load_magi2_turbo_vae") as load,
-            ):
-                runner.Magi2Runner.load_model(stub)
-                self.assertIs(load.call_args.kwargs["use_compile"], expected)
-
     @torch.no_grad()
     def test_sink_and_padding(self):
+        from lightx2v_platform.ops.magi2.metax_cuda.attention import _run_metax_fa2_with_sinks
+
         n, used, heads, dim = 256, 241, 8, 128
         q, k, v = self.rand(n, heads, dim), self.rand(n, 1, dim), self.rand(n, 1, dim)
         sinks = torch.linspace(2, 8, heads, device="cuda")
         scale = dim**-0.5
-        out = self.kernels._run_metax_fa2_with_sinks(q, k, v, sinks, used, scale, None)
+        out = _run_metax_fa2_with_sinks(q, k, v, sinks, used, scale, None)
         logits = torch.einsum("thd,sd->ths", q[:used].float(), k[:used, 0].float()) * scale
         scores = torch.cat([logits, sinks.view(1, heads, 1).expand(used, -1, -1)], -1).softmax(-1)
         reference = torch.einsum("ths,sd->thd", scores[..., :-1], v[:used, 0].float())
@@ -92,6 +129,8 @@ class MetaXRuntimeTest(unittest.TestCase):
 
     @torch.no_grad()
     def test_ranked_moe(self):
+        from lightx2v_platform.ops.magi2.metax_cuda import kernels as metax
+
         k = self.kernels
         gate = torch.randn(256, 512, device="cuda", generator=self.generator) / 512**0.5
         bias = torch.randn(256, device="cuda", generator=self.generator) * 0.05
@@ -101,18 +140,19 @@ class MetaXRuntimeTest(unittest.TestCase):
         args = (tokens, k.get_gate_bf16x3(gate), gate, bias, up, down)
         routing = dict(top_k=8, route_scale=5.16, route_norm=True, score_func="sigmoid", num_heads=1, num_experts=256)
         reference = k.magi2_mh_moe_ranked_op(*args, **routing)
-        metax = dict(routing, moe_backend="metax_mctlass_moe")
-        actual = k.magi2_mh_moe_ranked_op(*args, **metax)
+        token = metax.use_mctlass.set(True)
+        self.addCleanup(metax.use_mctlass.reset, token)
+        actual = k.magi2_mh_moe_ranked_op(*args, **routing)
         self.check_relative(actual, reference)
         # A 16 MiB Gate/Up budget splits 257 tokens into a full chunk and a one-token tail.
-        with patch.dict(os.environ, MAGI2_MOE_MAX_H_GB="0.015625"), patch.object(k, "_mh_moe_torch_route", wraps=k._mh_moe_torch_route) as route:
-            chunked = k.magi2_mh_moe_ranked_op(*args, **metax)
+        with patch.dict(os.environ, MAGI2_MOE_MAX_H_GB="0.015625"), patch.object(metax, "_route_chunk", wraps=metax._route_chunk) as route:
+            chunked = k.magi2_mh_moe_ranked_op(*args, **routing)
             self.assertEqual([call.args[0].shape[0] for call in route.call_args_list], [256, 1])
         self.check_relative(chunked, reference)
         # An explicitly selected backend must reject unsupported routing before launching a kernel.
         for key, value, reason in (("score_func", "softmax", "sigmoid"), ("num_heads", 2, "one.*head"), ("top_k", 4, "top_k"), ("num_experts", 128, "experts")):
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, reason):
-                k.magi2_mh_moe_ranked_op(*args, **{**metax, key: value})
+                k.magi2_mh_moe_ranked_op(*args, **{**routing, key: value})
 
     @torch.no_grad()
     def test_gelu_consumer(self):

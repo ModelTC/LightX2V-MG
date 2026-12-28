@@ -5,13 +5,13 @@ from __future__ import annotations
 
 import torch
 
-from lightx2v.common.offload.event_manager import EventSlotWeightAsyncStreamManager
 from lightx2v.models.networks.magi2.infer.transformer_infer import (
     Magi2PreviewTransformerInfer,
     Magi2RefinerTransformerInfer,
     Magi2TransformerInfer,
 )
 from lightx2v_platform.base.global_var import AI_DEVICE
+from lightx2v_platform.ops.magi2.offload import EventSlotWeightAsyncStreamManager
 
 torch_device_module = getattr(torch, AI_DEVICE)
 
@@ -104,23 +104,17 @@ class _Magi2TwoFamilyOffloadMixin:
         for _, mgr in self._family_managers:
             if mgr.contiguous_transfer is not None:
                 mgr.contiguous_transfer.close()
+            elif hasattr(mgr, "close"):
+                mgr.close()
         self._slot_graphs = None
         super().close()
 
     def _run_two_family_offload(self, block_weights, state: torch.Tensor, step_args: tuple) -> torch.Tensor:
         blocks = block_weights.blocks
         resident = block_weights.resident_block_indices
-        dense_shards = getattr(block_weights, "dense_shards", None)
-
-        def run_resident(index, hidden):
-            if dense_shards is None:
-                return self.run_block(index, blocks[index], hidden, *step_args)
-            with dense_shards.materialize(index):
-                return self.run_block(index, blocks[index], hidden, *step_args)
-
         if not self._family_managers:
-            for block_idx in range(len(blocks)):
-                state = run_resident(block_idx, state)
+            for block_idx, block in enumerate(blocks):
+                state = self.run_block(block_idx, block, state, *step_args)
             return state
 
         caller = torch_device_module.current_stream(self.load_stream.device)
@@ -145,7 +139,7 @@ class _Magi2TwoFamilyOffloadMixin:
         try:
             for block_idx in range(len(blocks)):
                 if block_idx in resident:
-                    state = run_resident(block_idx, state)
+                    state = self.run_block(block_idx, blocks[block_idx], state, *step_args)
                     continue
                 indices, mgr, slot_idx = assigned.pop(block_idx)
                 slot = mgr.wait_ready(slot_idx, stream=self.compute_stream)
@@ -171,16 +165,6 @@ class Magi2OffloadTransformerInfer(_Magi2TwoFamilyOffloadMixin, Magi2Transformer
     def __init__(self, config: dict, arch, *, sp_group=None, ep_group=None) -> None:
         super().__init__(config, arch, sp_group=sp_group, ep_group=ep_group)
         self._init_offload_state(config)
-        self.sync_after_block = config.get("offload_sync_after_block", False)
-        if not isinstance(self.sync_after_block, bool):
-            raise ValueError("offload_sync_after_block must be a boolean")
-
-    def run_block(self, block_idx: int, block, *args):
-        result = super().run_block(block_idx, block, *args)
-        # Optional device fence for runtimes that cannot sustain multiple queued blocks with pinned offload.
-        if self.sync_after_block:
-            torch_device_module.synchronize()
-        return result
 
     @torch.no_grad()
     def infer_with_blocks_offload(self, block_weights, pre_infer_out) -> torch.Tensor:

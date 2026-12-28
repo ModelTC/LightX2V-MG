@@ -22,8 +22,9 @@ from lightx2v.models.networks.magi2.infer.module_io import (
     Magi2RefinerPreInferOut,
 )
 from lightx2v.models.networks.magi2.kernels import (
+    combine_moe_outputs,
+    get_ep_exchange,
     get_gate_bf16x3,
-    get_magi2_metax_flash_attn2,
     get_magi2_sage_attn2,
     get_magi2_sage_attn2_sparse,
     magi2_ep_moe_overlapped_op,
@@ -40,7 +41,6 @@ from lightx2v.models.networks.magi2.kernels import (
     split_modality_ids,
     swiglu7_interleaved,
 )
-from lightx2v.models.networks.magi2.parallel import ep_mesh_groups, start_mesh_exchange
 from lightx2v.models.networks.magi2.weights.common import (
     Magi2DenseMLPWeights,
     Magi2MoEMLPWeights,
@@ -80,15 +80,13 @@ class _Magi2BaseTransformerInfer(BaseTransformerInfer):
         self.ep_group = ep_group
         self.sp_group_key = register_process_group(sp_group)
         self.ep_group_key = register_process_group(ep_group)
-        self.moe_backend = config.get("moe_backend", "auto")
-        self.ep_ulysses_key = self.ep_kv_key = 0
-        self.ep_mesh = None
         self.sp_size = 1 if sp_group is None else dist.get_world_size(sp_group)
         self.sp_rank = 0 if sp_group is None else dist.get_rank(sp_group)
         self.ep_size = 1 if ep_group is None else dist.get_world_size(ep_group)
         self.overlap_ep = bool((config.get("parallel") or {}).get("overlap_ep", True))
         self.ep_chunk_size = (config.get("parallel") or {}).get("ep_chunk_size")
         self.ep_quant_scheme = (config.get("parallel") or {}).get("ep_quant_scheme")
+        self.reference_precision = config.get("magi2_reference_precision", False)
         self.fp8_qmax = config.get("dit_fp8_activation_qmax")
         self.share_moe_input_quant = config.get("share_moe_input_quant", False)
         # Other architectures may use different GEMMs for fused and standalone FP8.
@@ -226,9 +224,7 @@ class _Magi2BaseTransformerInfer(BaseTransformerInfer):
                 xq,
                 xs,
                 self.ep_chunk_size,
-                moe_backend=self.moe_backend,
-                ep_ulysses_key=self.ep_ulysses_key,
-                ep_kv_key=self.ep_kv_key,
+                self.reference_precision,
             )
 
         # Quantized / LoRA MMWeight path (uses native MMWeight.apply with EP all-to-all overlap).
@@ -257,7 +253,7 @@ class _Magi2BaseTransformerInfer(BaseTransformerInfer):
                 moe.w13_scale.tensor if moe.fp8 else None,
                 moe.w2_scale.tensor if moe.fp8 else None,
                 self.fp8_qmax,
-                moe_backend=self.moe_backend,
+                self.reference_precision,
             ).reshape(num_tokens, moe_hidden)
             routed = mlp_w.merge_linear.apply(routed)
             agnostic = mlp_w.shared_expert_fc2.apply(swiglu7_interleaved(mlp_w.shared_expert_fc1.apply(h)))
@@ -265,22 +261,16 @@ class _Magi2BaseTransformerInfer(BaseTransformerInfer):
                 swiglu7_interleaved(mlp_w.modality_specific_shared_expert_fc1.apply(h, modality_ids)),
                 modality_ids,
             )
-            return routed + agnostic + per_mod
-
-        def exchange(dst, src):
-            if self.ep_mesh is not None:
-                return start_mesh_exchange(src, *self.ep_mesh, target=dst)
-            return dist.all_to_all_single(dst, src, group=self.ep_group, async_op=True).wait
+            return combine_moe_outputs(routed, agnostic, per_mod, shared_first=self.reference_precision)
 
         send_disp = moe_in.view(num_tokens, self.ep_size, local_num_heads, head_dim).transpose(0, 1).contiguous()
-        recv_disp = torch.empty_like(send_disp)
+        start_exchange = get_ep_exchange(self.ep_group_key)
+        receive = start_exchange(send_disp, self.ep_group, None)
+        if not self.overlap_ep:
+            recv_disp = receive()
+        agnostic = mlp_w.shared_expert_fc2.apply(swiglu7_interleaved(mlp_w.shared_expert_fc1.apply(h)))
         if self.overlap_ep:
-            wait = exchange(recv_disp, send_disp)
-            agnostic = mlp_w.shared_expert_fc2.apply(swiglu7_interleaved(mlp_w.shared_expert_fc1.apply(h)))
-            wait()
-        else:
-            exchange(recv_disp, send_disp)()
-            agnostic = mlp_w.shared_expert_fc2.apply(swiglu7_interleaved(mlp_w.shared_expert_fc1.apply(h)))
+            recv_disp = receive()
 
         owned = recv_disp.reshape(self.ep_size * num_tokens, local_num_heads, head_dim)
         moe_out = magi2_mh_moe_ranked_op(
@@ -299,25 +289,20 @@ class _Magi2BaseTransformerInfer(BaseTransformerInfer):
             moe.w13_scale.tensor if moe.fp8 else None,
             moe.w2_scale.tensor if moe.fp8 else None,
             self.fp8_qmax,
-            moe_backend=self.moe_backend,
+            self.reference_precision,
         )
         send_undisp = moe_out.view(self.ep_size, num_tokens, local_num_heads, head_dim).contiguous()
-        recv_undisp = torch.empty_like(send_undisp)
+        receive = start_exchange(send_undisp, self.ep_group, None)
+        if not self.overlap_ep:
+            recv_undisp = receive()
+        per_mod = mlp_w.modality_specific_shared_expert_fc2.apply(
+            swiglu7_interleaved(mlp_w.modality_specific_shared_expert_fc1.apply(h, modality_ids)),
+            modality_ids,
+        )
         if self.overlap_ep:
-            wait = exchange(recv_undisp, send_undisp)
-            per_mod = mlp_w.modality_specific_shared_expert_fc2.apply(
-                swiglu7_interleaved(mlp_w.modality_specific_shared_expert_fc1.apply(h, modality_ids)),
-                modality_ids,
-            )
-            wait()
-        else:
-            exchange(recv_undisp, send_undisp)()
-            per_mod = mlp_w.modality_specific_shared_expert_fc2.apply(
-                swiglu7_interleaved(mlp_w.modality_specific_shared_expert_fc1.apply(h, modality_ids)),
-                modality_ids,
-            )
+            recv_undisp = receive()
         routed_full = recv_undisp.transpose(0, 1).contiguous().view(num_tokens, moe_hidden)
-        return mlp_w.merge_linear.apply(routed_full) + agnostic + per_mod
+        return combine_moe_outputs(mlp_w.merge_linear.apply(routed_full), agnostic, per_mod, shared_first=self.reference_precision)
 
     def infer(self, block_weights, pre_infer_out):
         return self.infer_func(block_weights, pre_infer_out)
@@ -335,16 +320,10 @@ class Magi2TransformerInfer(_Magi2BaseTransformerInfer):
         ep_group: dist.ProcessGroup | None = None,
     ) -> None:
         super().__init__(config, arch, sp_group=sp_group, ep_group=ep_group)
-        parallel = config.get("parallel") or {}
-        if parallel.get("ep_use_attn_mesh"):
-            self.ep_mesh = ep_mesh_groups(config.get("magi2_attn_mesh"), ep_group)
-            self.ep_ulysses_key, self.ep_kv_key = map(register_process_group, self.ep_mesh)
-        self.sp_head_chunk = parallel.get("sp_head_chunk", 0)
+        self.sp_head_chunk = (config.get("parallel") or {}).get("sp_head_chunk", 0)
         divisors = config.get("nvfp4_attn_scale_divisors")
         self.scale_candidates = 127 if divisors is None else sum(1 << int(2 * (d - 4)) for d in divisors)
-        self.seq_p_quant_scheme = parallel.get("seq_p_quant_scheme")
-        self.attn_sp_group_key = self.sp_group_key
-        self.kv_group_key = 0
+        self.seq_p_quant_scheme = (config.get("parallel") or {}).get("seq_p_quant_scheme")
         self.attn_type = config.get("attn_type", "flash_attn3")
         # Keep slot warmup and graph replay on the same implementation. Triton
         # backend negotiation and wave calibration require host synchronization.
@@ -368,17 +347,6 @@ class Magi2TransformerInfer(_Magi2BaseTransformerInfer):
             get_magi2_sage_attn2_sparse()
             if self.sp_rank == 0:
                 logger.info("[magi2] attention=sage_attn2_sparse, sage2_sparsity={}, sage2_load_balance=False", self.sage2_sparsity)
-        elif self.attn_type == "metax_flash_attn2":
-            get_magi2_metax_flash_attn2()
-            if self.sp_size > self.num_kv_heads:
-                mesh = config.get("magi2_attn_mesh")
-                if mesh is None:
-                    raise ValueError("MAGI-2 needs the paired KV attention mesh when SP exceeds the number of KV heads")
-                self.attn_sp_group_key = register_process_group(mesh.get_group("ulysses"))
-                self.kv_group_key = register_process_group(mesh.get_group("kv"))
-                local_q = self.num_heads // mesh.size(1)
-                self._sink_start = mesh.get_local_rank("ulysses") * local_q
-                self._sink_end = self._sink_start + local_q
         if self.sp_rank == 0 and self.attn_type != "sage_attn2_sparse":
             logger.info("[magi2] attention={}", self.attn_type)
         self.mhc_sinkhorn_iters = arch.mhc_sinkhorn_iters
@@ -434,7 +402,7 @@ class Magi2TransformerInfer(_Magi2BaseTransformerInfer):
             self.head_dim,
             attn_w.q_norm.eps,
             self.softmax_scale,
-            self.attn_sp_group_key,
+            self.sp_group_key,
             self.attn_type,
             self.seq_p_quant_scheme,
             self.sp_head_chunk,
@@ -442,7 +410,6 @@ class Magi2TransformerInfer(_Magi2BaseTransformerInfer):
             self.sage2_load_balance,
             self.sage2_sparsity,
             sparse_blocks,
-            kv_group_key=self.kv_group_key,
         )
         return attn_w.linear_proj.apply(out, modality_ids)
 

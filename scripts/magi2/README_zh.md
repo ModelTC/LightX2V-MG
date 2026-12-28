@@ -35,8 +35,14 @@ bash scripts/magi2/server/start_server_8gpu.sh # HTTP 服务
 | --- | --- |
 | H100 80 GB | [BF16](../../configs/magi2/h100/magi2_h100_8gpu_sp8_ep8_offload.json) · [FP8](../../configs/magi2/h100/magi2_h100_8gpu_sp8_ep8_fp8_offload.json) · [FP8 + Sage2](../../configs/magi2/h100/magi2_h100_8gpu_sp8_ep8_fp8_sage_attn2_triton.json) · [FP8 + 稀疏 Sage2](../../configs/magi2/h100/magi2_h100_8gpu_sp8_ep8_fp8_sage_attn2_sparse.json) |
 | RTX 5090 32 GB | [BF16](../../configs/magi2/5090/magi2_5090_8gpu_sp8_ep8_bf16.json) · [FP8](../../configs/magi2/5090/magi2_5090_8gpu_sp8_ep8_fp8.json) · [NVFP4](../../configs/magi2/5090/magi2_5090_8gpu_sp8_ep8_nvfp4.json) |
-| MetaX C500 64 GiB × 16 | [BF16](../../configs/magi2/c500/magi2_c500_16gpu_sp16_ep16_offload.json) |
 | 单卡 240 GB | [BF16 全常驻](../../configs/magi2/magi2_8gpu_sp8_ep8.json) |
+| Moore Threads S5000 | [BF16 卸载](../../configs/magi2/platforms/musa_s5000/magi2_8gpu_sp8_ep8_musa_offload.json) · [FP8](../../configs/magi2/platforms/musa_s5000/magi2_8gpu_sp8_ep8_musa_fp8.json) · [FP8 卸载](../../configs/magi2/platforms/musa_s5000/magi2_8gpu_sp8_ep8_musa_fp8_offload.json) |
+| 海光 BW1000 | [8 卡 BF16](../../configs/magi2/platforms/hygon_bw1000/magi2_bw1000_8gpu_sp8_ep8_bf16.json) · [8 卡常驻服务](../../configs/magi2/platforms/hygon_bw1000/magi2_bw1000_8gpu_resident.json) · [16 卡常驻服务](../../configs/magi2/platforms/hygon_bw1000/magi2_bw1000_16gpu_resident.json) |
+| MetaX C500 64 GiB × 16 | [BF16](../../configs/magi2/platforms/metax_c500/magi2_c500_16gpu_sp16_ep16_offload.json) |
+
+S5000 使用 `PLATFORM=musa`，将 `model_path` 指向模型根目录。FP8 预设要求 `base/` 和 `text_encoder/` 都已离线量化为 E4M3，每个输出通道对应一个 FP32 缩放因子。索引支持 `fp8-sgl` 和 `fp8-triton`。推理时，线性层和 MoE 逐 token 动态量化激活值，注意力使用 BF16。
+
+BW1000 将 `MODEL_PATH` 设为模型根目录后，可运行 [8 卡推理](run_magi2_t2av_hygon_8gpu.sh)或[常驻服务](server/start_hygon_resident.sh)。使用 16 卡时，两台机器都需设置 `NNODES=2` 和主节点地址 `MASTER_ADDR`，并分别将 `NODE_RANK` 设为 0 和 1。
 
 稠密 Sage2 需要支持 `return_lse=True` 的 `sageattention`。稀疏 Sage2 默认 `sage2_sparsity=0.8`，可能影响生成质量。
 
@@ -46,7 +52,7 @@ bash scripts/magi2/server/start_server_8gpu.sh # HTTP 服务
 
 ## 16 × MetaX C500（64 GiB）
 
-[单机 BF16 配置](../../configs/magi2/c500/magi2_c500_16gpu_sp16_ep16_offload.json)默认生成 10 秒 720p 音视频，使用 16 步 Euler 和并行 Turbo VAE 解码。请在仓库根目录运行，按上文准备完整权重。
+[单机 BF16 配置](../../configs/magi2/platforms/metax_c500/magi2_c500_16gpu_sp16_ep16_offload.json)默认生成 10 秒 720p 音视频，使用 16 步 Euler 和并行 Turbo VAE 解码。请在仓库根目录运行，按上文准备完整权重。
 
 - 本配置已在 MetaX 版 PyTorch 2.10 和 Transformers 5.17.0 上验证。还需要 FlashAttention 2.6.3（需返回 LSE）、`mcoplib` 和 `mctlassEx`。选择与 MACA 和 PyTorch 兼容的版本。音视频读写需要 PyAV、FFmpeg、OpenCV、Pillow 和 pillow-heif。
 - 按高速互连域排列可见设备。SP16 将进程 0–7 和 8–15 分为两组，各自做 8 路 Ulysses，同列进程交换 KV。`parallel.ep_use_attn_mesh` 让 EP16 复用这张通信网格，每个进程负责一个 MoE 头。
@@ -59,7 +65,7 @@ export PLATFORM=metax_cuda DTYPE=BF16
 export TORCHINDUCTOR_COMPILE_THREADS=1
 torchrun --standalone --nproc_per_node=16 -m lightx2v.infer \
   --model_cls magi2 --task t2av --model_path "$src" \
-  --config_json configs/magi2/c500/magi2_c500_16gpu_sp16_ep16_offload.json \
+  --config_json configs/magi2/platforms/metax_c500/magi2_c500_16gpu_sp16_ep16_offload.json \
   --prompt "A red sailboat crosses an alpine lake. Soft wind and rippling water." \
   --seconds 10 --aspect_ratio 16:9 --seed 42 \
   --save_result_path ./magi2-c500.mp4
@@ -68,7 +74,7 @@ torchrun --standalone --nproc_per_node=16 -m lightx2v.infer \
 测试 5–30 秒文生音视频和 10 秒多模态参考时，服务使用 18 层常驻，给长序列留出显存。下面用 `jq` 生成配置副本，仅修改 `offload_resident_blocks`。其余 22 层约需 770 GiB 锁页主机内存。启动服务后，通过 [T2AV 客户端](server/post_magi2_t2av.py) 提交请求。参考生成沿用 `task="t2av"`，在请求中按顺序添加 `reference_groups`，每组指定一个 `image_path` 或 `video_path`。请使用服务进程可读的路径。
 
 ```bash
-jq '.offload_resident_blocks = 18' configs/magi2/c500/magi2_c500_16gpu_sp16_ep16_offload.json > ./c500-service.json
+jq '.offload_resident_blocks = 18' configs/magi2/platforms/metax_c500/magi2_c500_16gpu_sp16_ep16_offload.json > ./c500-service.json
 PLATFORM=metax_cuda DTYPE=BF16 TORCHINDUCTOR_COMPILE_THREADS=1 \
   torchrun --standalone --nproc_per_node=16 -m lightx2v.server \
   --model_cls magi2 --model_path "$src" \

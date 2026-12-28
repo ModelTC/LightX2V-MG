@@ -8,8 +8,9 @@ import os
 import re
 import time
 from collections import defaultdict
-from collections.abc import MutableMapping
+from collections.abc import Callable, MutableMapping
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from dataclasses import dataclass, fields
 from typing import Any, Iterator
 
@@ -95,7 +96,7 @@ class Magi2ExpertShard:
 
 
 class _UnpinnedCPUWeightMap(SharedWeightViewMap, MutableMapping):
-    """Mapping passed to WeightModule.load() when pin_cpu_weights=False to avoid pinning CPU tensors."""
+    """Pass file-backed or already pinned CPU tensors to WeightModule.load() without copying."""
 
     def __init__(self, data: dict[str, torch.Tensor]) -> None:
         self._data = data
@@ -565,6 +566,9 @@ def stream_magi2_units(
     pin_cpu: bool = True,
     pin_expert_down_blocks: int = 0,
     max_workers: int = 8,
+    checkpoint_adapter=None,
+    validate_unit: Callable[[dict[str, torch.Tensor]], None] | None = None,
+    pin_host_unit: Callable[[dict[str, torch.Tensor], ThreadPoolExecutor], None] | None = None,
 ) -> Iterator[tuple[str, dict[str, torch.Tensor] | _UnpinnedCPUWeightMap]]:
     """Stream checkpoint unit-by-unit (pre_adapter, blocks.0..N-1, post_adapter) for WeightModule.load()."""
     if mode == "official":
@@ -616,7 +620,11 @@ def stream_magi2_units(
                 out[target_name] = _read_rows(handle, source_name, row_range=row_range)
         return out
 
-    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+    prepare = getattr(checkpoint_adapter, "prepare", None)
+    pack_host_block = getattr(checkpoint_adapter, "pack_host_block", None)
+    with ExitStack() as stack, ThreadPoolExecutor(max_workers=max_workers) as pool:
+        # A platform may replace checkpoint leaves and optionally prefetch each unit.
+        prefetched = prepare(units, unit_names, ep_suffixes, stack) if prepare is not None else None
         for unit_idx, uname in enumerate(unit_names, start=1):
             unit_by_shard = units[uname]
             block_idx: int | None = int(uname.split(".", 1)[1]) if uname.startswith("blocks.") else None
@@ -627,7 +635,9 @@ def stream_magi2_units(
                 unit_device = device
 
             raw: dict[str, torch.Tensor] = {}
-            if len(unit_by_shard) == 1:
+            if prefetched is not None:
+                raw = next(prefetched)
+            elif len(unit_by_shard) == 1:
                 raw.update(read_shard(next(iter(unit_by_shard.items()))))
             else:
                 for shard_state in pool.map(read_shard, unit_by_shard.items()):
@@ -636,6 +646,11 @@ def stream_magi2_units(
             if mode == "preview":
                 raw = _relayout_preview_experts(raw)
 
+            if validate_unit is not None:
+                validate_unit(raw)
+
+            # Consume any platform-specific tensors before the native layout conversions.
+            packed = checkpoint_adapter.pack(block_idx, raw) if checkpoint_adapter is not None else None
             unit_dict: dict[str, torch.Tensor] = {}
             for name in list(raw.keys()):
                 tensor = raw.pop(name)
@@ -669,8 +684,15 @@ def stream_magi2_units(
 
                 unit_dict[name] = tensor.to(device=unit_device, dtype=dtype)
             del raw
+            if packed:
+                unit_dict.update({name: tensor.to(device=unit_device) for name, tensor in packed.items()})
+            del packed
 
-            if unit_device.type == "cpu" and not pin_cpu:
+            if unit_device.type == "cpu" and (not pin_cpu or pin_host_unit is not None):
+                if pin_cpu:
+                    pin_host_unit(unit_dict, pool)
+                elif pack_host_block is not None and block_idx is not None:
+                    pack_host_block(unit_dict)
                 yield uname, _UnpinnedCPUWeightMap(unit_dict)
             else:
                 yield uname, unit_dict

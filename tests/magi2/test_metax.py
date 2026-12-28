@@ -16,11 +16,12 @@ import torch
 
 ROOT = Path(__file__).resolve().parents[2]
 NETWORK = ROOT / "lightx2v/models/networks/magi2"
+METAX = ROOT / "lightx2v_platform/ops/magi2/metax_cuda"
 
 
 def load(name):
     # Avoid initializing a device backend for CPU-only tests.
-    spec = importlib.util.spec_from_file_location(name, NETWORK / (name + ".py"))
+    spec = importlib.util.spec_from_file_location(name, METAX / (name + ".py"))
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -28,7 +29,7 @@ def load(name):
 
 class C500Test(unittest.TestCase):
     def test_moe_chunk_budget(self):
-        chunk_size = load("metax").metax_moe_chunk_size
+        chunk_size = load("kernels").metax_moe_chunk_size
         w13 = torch.empty(256, 4096, 512, dtype=torch.bfloat16, device="meta")
         with patch.dict(os.environ):
             os.environ.pop("MAGI2_MOE_MAX_H_GB", None)
@@ -44,27 +45,50 @@ class C500Test(unittest.TestCase):
                     chunk_size(w13, 8)
 
     def test_config(self):
-        validate = load("metax").validate_metax
-        arch = SimpleNamespace(num_attention_heads=64, num_query_groups=8, moe_num_heads=16)
-        cfg = json.loads((ROOT / "configs/magi2/c500/magi2_c500_16gpu_sp16_ep16_offload.json").read_text())
-        self.assertTrue(validate(cfg, arch, 16))
+        runner = load("runner")
+
+        def validate(config):
+            runner.configure(config)
+            size = config["parallel"].get("seq_p_size", 8)
+            heads = runner.parallel_kv_heads(config, size, 8)
+            self.assertEqual(heads % size, 0)
+            return config["magi2_paired_kv"]
+
+        cfg = json.loads((ROOT / "configs/magi2/platforms/metax_c500/magi2_c500_16gpu_sp16_ep16_offload.json").read_text())
+        self.assertTrue(validate(cfg))
         self.assertTrue(cfg["use_compile"])
         self.assertFalse(cfg["vae_use_compile"])
-        self.assertFalse(validate({"attn_type": "flash_attn3", "parallel": {"ep_chunk_size": 8}}, arch, 8))
+        self.assertFalse(validate({"attn_type": "flash_attn3", "parallel": {"ep_chunk_size": 8}}))
         for key, value in (("ep_size", 8), ("ep_chunk_size", 128), ("ep_quant_scheme", "fp8"), ("seq_p_quant_scheme", "fp4"), ("ep_use_attn_mesh", "false")):
             with self.subTest(key=key), self.assertRaises(ValueError):
-                validate(dict(cfg, parallel={**cfg["parallel"], key: value}), arch, 16)
+                validate(dict(cfg, parallel={**cfg["parallel"], key: value}))
         for key, value in (("dit_quantized", True), ("magi2_slot_graph", True), ("vae_use_compile", "false"), ("offload_sync_after_block", 1)):
             with self.subTest(key=key), self.assertRaises(ValueError):
-                validate({**cfg, key: value}, arch, 16)
+                validate({**cfg, key: value})
 
     def test_schemas(self):
-        tree = ast.parse((NETWORK / "kernels.py").read_text())
-        defs = {n.name: n.args for n in tree.body if isinstance(n, ast.FunctionDef)}
-        for name, extra in (("mh_moe_ranked", "moe_backend"), ("ep_moe_overlapped", "ep_kv_key"), ("sink_attn_qkv", "kv_group_key")):
-            real = defs["magi2_" + name + "_op"]
-            self.assertIn(extra, [arg.arg for arg in real.args])
-            self.assertEqual(ast.dump(real), ast.dump(defs["_magi2_" + name + "_fake"]))
+        def signatures(path):
+            tree = ast.parse(path.read_text())
+            return {n.name: n.args for n in tree.body if isinstance(n, ast.FunctionDef)}
+
+        shared = signatures(NETWORK / "kernels.py")
+        metax = signatures(METAX / "kernels.py")
+        self.assertEqual(ast.dump(metax["magi2_mh_moe_ranked_op"]), ast.dump(shared["magi2_mh_moe_ranked_op"]))
+        for name in ("mh_moe_ranked", "ep_moe_overlapped", "sink_attn_qkv"):
+            real = shared["magi2_" + name + "_op"]
+            self.assertFalse({"moe_backend", "ep_ulysses_key", "ep_kv_key", "kv_group_key"}.intersection(arg.arg for arg in real.args))
+            self.assertEqual(ast.dump(real), ast.dump(shared["_magi2_" + name + "_fake"]))
+
+    def test_short_router_tail(self):
+        route = load("kernels")._route_chunk
+        rng = torch.Generator().manual_seed(101)
+        tokens = torch.randn(256, 1, 16, generator=rng).bfloat16()
+        gate = torch.randn(32, 16, generator=rng)
+        bias = torch.randn(32, generator=rng)
+        full = route(tokens, gate, bias, 8, 5.16, True, 32)
+        tail = route(tokens[:1], gate, bias, 8, 5.16, True, 32)
+        for got, expected in zip(tail, full):
+            torch.testing.assert_close(got, expected[:, :1], rtol=0, atol=0)
 
 
 class Magi2ParallelTest(unittest.TestCase):
