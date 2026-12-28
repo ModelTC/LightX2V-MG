@@ -313,6 +313,10 @@ class Magi2TransformerInfer(_Magi2BaseTransformerInfer):
         self.scale_candidates = 127 if divisors is None else sum(1 << int(2 * (d - 4)) for d in divisors)
         self.seq_p_quant_scheme = (config.get("parallel") or {}).get("seq_p_quant_scheme")
         self.attn_type = config.get("attn_type", "flash_attn3")
+        if self.stacked:
+            from lightx2v.utils.registry_factory import ATTN_WEIGHT_REGISTER
+
+            self.attention = ATTN_WEIGHT_REGISTER[self.attn_type]()
         # Keep slot warmup and graph replay on the same implementation. Triton
         # backend negotiation and wave calibration require host synchronization.
         if self.attn_type == "sage_attn2_triton" and (config.get("magi2_slot_graph") or config.get("compile_options", {}).get("triton.cudagraphs")):
@@ -393,7 +397,7 @@ class Magi2TransformerInfer(_Magi2BaseTransformerInfer):
         sinks_t = attn_w.sinks.tensor.squeeze(0) if attn_w.sinks.tensor.ndim == 2 and attn_w.sinks.tensor.shape[0] == 1 else attn_w.sinks.tensor
         sinks_local = sinks_t[..., self._sink_start : self._sink_end].contiguous()
         if self.stacked:
-            out = grouped.attention(qkv, gate, attn_w, rope, modality_ids, sinks_local, used_tokens, self.sp_group, self.head_dim)
+            out = grouped.attention(self.attention, qkv, gate, attn_w, rope, modality_ids, sinks_local, used_tokens, self.sp_group, self.head_dim)
             return attn_w.linear_proj.apply(out, modality_ids)
         out = magi2_sink_attn_qkv_op(
             qkv,

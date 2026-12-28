@@ -91,7 +91,7 @@ def load_config(deployment_config: dict) -> dict:
     stacked = deployment_config.get("weight_layout") == "stacked"
     config = {
         "model_cls": "magi2",
-        "attn_type": "flash_attn2" if stacked else "flash_attn3",
+        "attn_type": "flash_attn3",
         "sage2_load_balance": True,
         "use_turbo_vae": True,
         "vae_decode_parallel": not stacked,
@@ -135,8 +135,13 @@ def load_config(deployment_config: dict) -> dict:
         if config.get("compile_options", {}).get("triton.cudagraphs"):
             raise ValueError("Disable Inductor CUDA graphs when capturing MAGI-2 offload slots")
         config["use_cuda_graph"] = True  # Configure NCCL graph support before group initialization.
-    attention_backends = ("flash_attn2",) if stacked else ("flash_attn3", "sage_attn2", "sage_attn2_triton", "sage_attn2_sparse", "flashinfer_nvfp4")
-    if config["attn_type"] not in attention_backends:
+    attention_backends = ("flash_attn3", "sage_attn2", "sage_attn2_triton", "sage_attn2_sparse", "flashinfer_nvfp4")
+    if stacked:
+        from lightx2v.utils.registry_factory import ATTN_WEIGHT_REGISTER
+
+        if not hasattr(ATTN_WEIGHT_REGISTER.get(config["attn_type"]), "apply_with_lse"):
+            raise ValueError("Stacked MAGI-2 requires a registered attention backend with apply_with_lse")
+    elif config["attn_type"] not in attention_backends:
         raise ValueError(f"MAGI-2 attn_type must be one of {attention_backends}, got {config['attn_type']!r}")
 
     if not isinstance(config["sage2_load_balance"], bool):

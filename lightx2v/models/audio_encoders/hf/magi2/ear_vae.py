@@ -195,12 +195,6 @@ class EarAttention(nn.Module):
         q = _apply_rotary_pos_emb(q.to(torch.float32), freqs).to(dtype)
         k = _apply_rotary_pos_emb(k.to(torch.float32), freqs).to(dtype)
 
-        if PLATFORM == "metax_cuda" and x.size(0) == 1:
-            from lightx2v.common.ops.attn.flash_attn import flash_attention
-
-            out = flash_attention(*(t[0].transpose(0, 1).half() for t in (q, k, v)))
-            if out is not None:
-                return self.to_out(out.reshape_as(x).to(x.dtype))
         if _flash_attn_func is not None and x.is_cuda:
             qf, kf, vf = (rearrange(t, "b h n d -> b n h d").to(torch.float16) for t in (q, k, v))
             out = _flash_attn_func(qf, kf, vf).to(dtype=x.dtype)

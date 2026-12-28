@@ -5,7 +5,6 @@ import torch
 import torch.nn.functional as F
 import triton
 
-from lightx2v.common.ops.attn.flash_attn import flash_attention
 from lightx2v.common.ops.swiglu7 import swiglu7_pair
 from lightx2v.models.networks.magi2.kernels import _mhc_mix_output_kernel, _ulysses_out_a2a, _ulysses_packed_qkv_a2a
 from lightx2v.models.networks.magi2.weights.common import grouped_linear
@@ -64,7 +63,7 @@ def rotate(x, rope):
     return torch.cat((a * cos - b * sin, b * cos + a * sin, tail), dim=-1).bfloat16()
 
 
-def attention(qkv, gate, attn, rope, order, sinks, valid, group, dim):
+def attention(backend, qkv, gate, attn, rope, order, sinks, valid, group, dim):
     kv = (qkv.size(-1) - gate.size(-1) * dim) // 2
     q, k, v = qkv.split((gate.size(-1) * dim, kv, kv), dim=-1)
     q = grouped_rms(q.unflatten(-1, (-1, dim)), attn.q_norm, order.sizes, torch.float32)
@@ -75,7 +74,8 @@ def attention(qkv, gate, attn, rope, order, sinks, valid, group, dim):
     v = v.unflatten(-1, (-1, dim))[order.inv_perm]
     if group is not None:
         q, k, v = _ulysses_packed_qkv_a2a(q, k, v, group)
-    out, lse = flash_attention(q[:valid], k[:valid], v[:valid], with_lse=True)
+    out, lse = backend.apply_with_lse(q[:valid], k[:valid], v[:valid], softmax_scale=dim**-0.5)
+    out = out.view(valid, q.shape[1], dim)
     # Round to BF16 before the sink correction and again before the output gate.
     out = (out.float() * torch.sigmoid(lse - sinks).unsqueeze(-1)).to(q.dtype)
     if valid < len(q):

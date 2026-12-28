@@ -14,7 +14,7 @@
   "use_compile": false,
   "warmup": false,
   "weight_layout": "stacked",
-  "attn_type": "flash_attn2",
+  "attn_type": "metax_flash_attn2",
   "moe_chunk_size": 32768,
   "parallel": {
     "seq_p_size": 8,
