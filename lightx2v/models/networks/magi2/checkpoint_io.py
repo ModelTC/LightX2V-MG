@@ -887,8 +887,7 @@ def stream_magi2_units(
         )
     if fast_reader is not None:
         logger.info(
-            f"[magi2] fast weight load done: rank={_rank} reader_workers={fast_pool._max_workers} "
-            f"direct_bytes={fast_reader.bytes_read / (1024**3):.1f}GiB wall={time.perf_counter() - t_start:.1f}s"
+            f"[magi2] fast weight load done: rank={_rank} reader_workers={fast_pool._max_workers} direct_bytes={fast_reader.bytes_read / (1024**3):.1f}GiB wall={time.perf_counter() - t_start:.1f}s"
         )
         fast_pool.shutdown(wait=False, cancel_futures=True)
         fast_reader.close()

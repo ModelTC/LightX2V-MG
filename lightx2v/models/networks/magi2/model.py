@@ -6,6 +6,7 @@ from __future__ import annotations
 import torch
 import torch.distributed as dist
 
+from lightx2v.models.networks.magi2._stage_timer import stage_timer
 from lightx2v.models.networks.magi2.arch_config import Magi2ArchConfig
 from lightx2v.models.networks.magi2.base_model import Magi2BaseModel
 from lightx2v.models.networks.magi2.checkpoint_io import (
@@ -14,7 +15,6 @@ from lightx2v.models.networks.magi2.checkpoint_io import (
 )
 from lightx2v.models.networks.magi2.infer.offload.transformer_infer import Magi2OffloadTransformerInfer
 from lightx2v.models.networks.magi2.infer.post_infer import Magi2PostInfer
-from lightx2v.models.networks.magi2._stage_timer import stage_timer
 from lightx2v.models.networks.magi2.infer.pre_infer import Magi2PreInfer
 from lightx2v.models.networks.magi2.infer.transformer_infer import Magi2TransformerInfer
 from lightx2v.models.networks.magi2.magi2_packing import Magi2OfficialSequence
