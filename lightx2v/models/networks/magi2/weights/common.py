@@ -34,11 +34,6 @@ def make_mm_weight(
         bias_name,
         create_cuda_buffer=create_cuda_buffer,
     )
-    # Platform quant MMWeights (e.g. ``mxfp8-npu``) read load/runtime switches from the
-    # config object passed to ``set_config``; plain MMWeights accept and store it too.
-    set_config = getattr(mm, "set_config", None)
-    if set_config is not None:
-        set_config(config)
     if mm_type == "fp8-f16-accum":
         mm.enable_fp8_f16_accum(config["dit_fp8_activation_qmax"])
     if bias_name is None:
@@ -179,8 +174,8 @@ class Magi2ModalityLinearWeights(WeightModule):
         if stacked.shape[0] != expected_rows:
             raise ValueError(f"{self.weight_name}: expected {expected_rows} stacked rows for {self.num_modality} modalities, got {tuple(stacked.shape)}")
         scales = weight_dict.pop(self.weight_name + "_scale", None)
-        if scales is not None and (scales.dim() == 0 or scales.shape[0] != expected_rows):
-            raise ValueError(f"{self.weight_name}: expected {expected_rows} stacked scale rows, got {tuple(scales.shape)}")
+        if scales is not None and scales.shape != (expected_rows, 1):
+            raise ValueError(f"{self.weight_name}: expected {expected_rows} per-channel scales, got {tuple(scales.shape)}")
         for m, chunk in enumerate(stacked.chunk(self.num_modality, dim=0)):
             key = modality_weight_name(self.weight_name, m)
             weight_dict[key] = chunk.contiguous()
@@ -298,85 +293,8 @@ class Magi2MultiHeadMoEWeights(WeightModule):
         self.register_parameter("experts_w2", make_tensor_weight(f"{prefix}.experts.w2", create_cuda_buffer=create_cuda_buffer))
 
 
-class Magi2MindieRouterWeights(WeightModule):
-    """Router gate + expert bias kept in official dtype for the MindIE fused MHMoE backend."""
-
-    def __init__(self, prefix: str, *, create_cuda_buffer: bool = False) -> None:
-        super().__init__()
-        self.register_parameter("router_gate", make_tensor_weight(f"{prefix}.router.gate", create_cuda_buffer=create_cuda_buffer))
-        self.register_parameter("router_expert_bias", make_tensor_weight(f"{prefix}.router.expert_bias", create_cuda_buffer=create_cuda_buffer))
-
-
-_MINDIE_MOE_BACKENDS = ("mindie_fused", "mindie_fused_w8a8", "mindie_fused_bf16")
-
-
-class Magi2MindiePackedMoEWeights(WeightModule):
-    """Packed MXFP4 (routed) + MXFP8 (shared/modality) uint8 weights and E8M0 scales for MindIE ``fused_mhmoe``.
-
-    Leaf names follow the packed keys produced by
-    ``mindie_fused_mhmoe.quantize_mindie_moe_unit`` under ``{prefix}.mindie``.
-    Routed leaves are the local EP head-row shard; shared/modality leaves hold
-    ``N = 1 + num_modality`` stacked experts (0 = shared, 1.. = video/audio/text).
-    """
-
-    _LEAF_NAMES = (
-        "w_gate_weight",
-        "w_gate_weight_scale",
-        "w_up_weight",
-        "w_up_weight_scale",
-        "w_down_weight",
-        "w_down_weight_scale",
-        "w_shared_fc1",
-        "w_shared_fc1_scale",
-        "w_shared_fc2",
-        "w_shared_fc2_scale",
-    )
-
-    def __init__(self, prefix: str, *, create_cuda_buffer: bool = False) -> None:
-        super().__init__()
-        for name in self._LEAF_NAMES:
-            self.register_parameter(name, make_tensor_weight(f"{prefix}.{name}", create_cuda_buffer=create_cuda_buffer))
-
-
-class Magi2MindieBF16MoEWeights(WeightModule):
-    """BF16 MoE weights laid out for the MindIE-SD d512 BF16 kernel.
-
-    Leaf names follow ``mindie_fused_mhmoe.prepare_mindie_bf16_moe_unit``.
-    Routed leaves are the local EP head-row shard with right-operand layout
-    (gate/up ``[rows, head_dim, inter]``, down ``[rows, inter, head_dim]``);
-    shared/modality leaves hold the stacked ``[gate; up]`` rows with
-    ``N = 1 + num_modality`` (0 = shared, 1.. = video/audio/text).
-    """
-
-    _LEAF_NAMES = (
-        "w_gate_weight",
-        "w_up_weight",
-        "w_down_weight",
-        "w_shared_fc1",
-        "w_shared_fc2",
-    )
-
-    def __init__(self, prefix: str, *, create_cuda_buffer: bool = False) -> None:
-        super().__init__()
-        for name in self._LEAF_NAMES:
-            self.register_parameter(name, make_tensor_weight(f"{prefix}.{name}", create_cuda_buffer=create_cuda_buffer))
-
-
 class Magi2MoEMLPWeights(WeightModule):
-    """Full MoE MLP weights (split/merge, shared expert, per-modality shared expert, routed MoE).
-
-    ``moe_backend`` selects the expert execution backend:
-
-    * ``"native"`` (default): LightX2V's own routed/shared weights (CUDA/CPU path).
-    * ``"mindie_fused"``: packed MXFP4/MXFP8 weights consumed by MindIE-SD
-      ``fused_mhmoe`` on Ascend NPU (routed W4A4 + shared/modality W8A8);
-      split/merge stay plain BF16 and the shared/modality/routed weights live
-      under the ``mindie`` child module.
-    * ``"mindie_fused_w8a8"``: the same packed container holding all-MXFP8
-      weights (routed W8A8 + shared/modality W8A8, ``local_moe_ffn_w8a8``).
-    * ``"mindie_fused_bf16"``: BF16 weights laid out for the MindIE d512 BF16
-      kernel under ``mindie``.
-    """
+    """Full MoE MLP weights (split/merge, shared expert, per-modality shared expert, routed MoE)."""
 
     def __init__(
         self,
@@ -389,40 +307,19 @@ class Magi2MoEMLPWeights(WeightModule):
         shared_inter: int,
         modality_inter: int,
         create_cuda_buffer: bool = False,
-        moe_backend: str = "native",
-        layer_idx: int = -1,
     ) -> None:
         super().__init__()
         self.num_modality = num_modality
         self.modality_inter = modality_inter
-        self.moe_backend = moe_backend
-        self.layer_idx = int(layer_idx)
-        is_mindie = moe_backend in _MINDIE_MOE_BACKENDS
-        plain_config = dict(config, dit_quant_scheme="Default")
         self.add_module("pre_norm", make_fp32_rms_weight(f"{prefix}.pre_norm.weight", create_cuda_buffer=create_cuda_buffer))
         self.add_module(
             "split_linear",
-            make_mm_weight(
-                plain_config if is_mindie else config,
-                f"{prefix}.split_linear.weight",
-                None,
-                create_cuda_buffer=create_cuda_buffer,
-            ),
+            make_mm_weight(config, f"{prefix}.split_linear.weight", None, create_cuda_buffer=create_cuda_buffer),
         )
         self.add_module(
             "merge_linear",
-            make_mm_weight(
-                plain_config if is_mindie else config,
-                f"{prefix}.merge_linear.weight",
-                None,
-                create_cuda_buffer=create_cuda_buffer,
-            ),
+            make_mm_weight(config, f"{prefix}.merge_linear.weight", None, create_cuda_buffer=create_cuda_buffer),
         )
-        if is_mindie:
-            packed_cls = Magi2MindieBF16MoEWeights if moe_backend == "mindie_fused_bf16" else Magi2MindiePackedMoEWeights
-            self.add_module("mindie", packed_cls(f"{prefix}.mindie", create_cuda_buffer=create_cuda_buffer))
-            self.add_module("mindie_router", Magi2MindieRouterWeights(f"{prefix}.moe_mlp", create_cuda_buffer=create_cuda_buffer))
-            return
         self.add_module(
             "shared_expert_fc1",
             make_mm_weight(config, f"{prefix}.shared_expert_fc1.weight", None, create_cuda_buffer=create_cuda_buffer),

@@ -9,7 +9,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageOps
 
-try:  # optional: HEIF/AVIF inputs only; NPU images may omit pillow-heif
+try:  # HEIF support is optional.
     from pillow_heif import register_heif_opener
 except ImportError:  # pragma: no cover - environment dependent
     register_heif_opener = None

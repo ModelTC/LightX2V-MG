@@ -14,9 +14,8 @@ import triton.language as tl
 from loguru import logger
 from torch.utils.weak import WeakTensorKeyDictionary
 
-from lightx2v.models.networks.magi2._stage_timer import stage_timer
 from lightx2v.utils.parallel import is_main_process
-from lightx2v_platform.ops.magi2 import select_kernel
+from lightx2v_platform.ops.magi2 import get_extension, select_kernel
 from lightx2v_platform.ops.mm import w8a8
 
 from . import sage2_dispatch
@@ -59,6 +58,10 @@ except ImportError:
 SWIGLU7_ALPHA = 1.702
 SWIGLU7_LIMIT = 7.0
 ROUTE_NORM_EPS = 1e-12
+
+_is_capturing = select_kernel(torch.cuda.is_current_stream_capturing, "is_current_stream_capturing")
+_mhc_triton_device = get_extension("kernels", "mhc_triton_device")
+_clone_mhc_views = get_extension("kernels", "clone_mhc_views", False)
 
 
 # ---------------------------------------------------------------------------
@@ -330,7 +333,7 @@ def get_gate_bf16x3(gate_fp32: torch.Tensor) -> torch.Tensor:
         ver = 0
     key = (gate_fp32.data_ptr(), ver, tuple(gate_fp32.shape), gate_fp32.device)
     # Offload overwrites slot weights. Capture the conversion itself on every replay.
-    capturing = gate_fp32.is_cuda and torch.cuda.is_current_stream_capturing()
+    capturing = _is_capturing()
     cached = _GATE_BF16X3_CACHE.get(gate_fp32)
     if not capturing and cached is not None and cached[0] == key:
         return cached[1]
@@ -1615,7 +1618,9 @@ def magi2_mhc_pre_norm_fused_op(
         else:
             w2 = out_norm_weight.float().view(out_num_modality, hidden).index_select(0, modality_ids)
             x_norm = (xf * w2).to(streams.dtype)
-        return x_norm, h_post.clone(), h_res.view(tokens, num_stream, num_stream).clone()
+        if _clone_mhc_views:
+            h_post, h_res = h_post.clone(), h_res.clone()
+        return x_norm, h_post, h_res.view(tokens, num_stream, num_stream)
 
     if not streams.is_contiguous():
         streams = streams.contiguous()
@@ -1885,15 +1890,6 @@ def _magi2_v2_mhc_sinkhorn_post_kernel(
     tl.store(res_ptr + t[:, None] * (N * N) + offs_nn[None, :], tl.reshape(m, (BT, N * N)), mask=tmask[:, None])
 
 
-def _mhc_triton_enabled(streams: torch.Tensor) -> bool:
-    """Whether the fused Triton mHC kernels may run on this device (CUDA always; NPU gated by MAGI2_MHC_TRITON)."""
-    if streams.is_cuda:
-        return True
-    if streams.device.type == "npu":
-        return os.environ.get("MAGI2_MHC_TRITON", "1") != "0"
-    return False
-
-
 def _get_v2_mhc_w_pad(proj_weight: torch.Tensor, num_modality: int) -> tuple[torch.Tensor, torch.Tensor]:
     """Pack FP32 mHC proj weight [M * 24, K] -> (w_hi, w_lo) each [M, K, 32] bf16 (exact FP32-precision split)."""
     total_out, k_dim = proj_weight.shape
@@ -1904,7 +1900,7 @@ def _get_v2_mhc_w_pad(proj_weight: torch.Tensor, num_modality: int) -> tuple[tor
         ver = 0
     key = (proj_weight.data_ptr(), ver, num_modality, proj_weight.device)
     # Offload overwrites slot weights. Capture the conversion itself on every replay.
-    capturing = proj_weight.is_cuda and torch.cuda.is_current_stream_capturing()
+    capturing = _is_capturing()
     cached = _V2_MHC_W_PAD_CACHE.get(proj_weight)
     if not capturing and cached is not None and cached[0] == key:
         return cached[1]
@@ -1936,7 +1932,7 @@ def magi2_v2_mhc_pre_norm_fused_op(
     tokens, num_stream, hidden = streams.shape
     k_dim = num_stream * hidden
     block_c = triton.next_power_of_2(hidden)
-    if not _mhc_triton_enabled(streams) or num_stream != 4 or k_dim % 128 or streams.dtype != torch.bfloat16 or block_c > 8192:
+    if not (streams.is_cuda or streams.device.type == _mhc_triton_device) or num_stream != 4 or k_dim % 128 or streams.dtype != torch.bfloat16 or block_c > 8192:
         flat = streams.reshape(tokens, k_dim).float()
         rms = flat * torch.rsqrt(flat.pow(2).mean(-1, keepdim=True) + mhc_eps)
         n_cols = proj_weight.shape[0] // mhc_num_modality
@@ -1957,7 +1953,9 @@ def magi2_v2_mhc_pre_norm_fused_op(
         else:
             w2 = out_norm_weight.float().view(out_num_modality, hidden).index_select(0, modality_ids)
             x_norm = (xf * w2).to(streams.dtype)
-        return x_norm, h_post.clone(), h_res.view(tokens, num_stream, num_stream).clone()
+        if _clone_mhc_views:
+            h_post, h_res = h_post.clone(), h_res.clone()
+        return x_norm, h_post, h_res.view(tokens, num_stream, num_stream)
 
     if not streams.is_contiguous():
         streams = streams.contiguous()
@@ -2059,7 +2057,7 @@ def magi2_v2_mhc_sinkhorn_mix_output_op(
 def mix_residual_streams(streams, block_out, h_post, h_res, sinkhorn_iters, eps, *, inplace=False):
     # One program reads all four streams for its own token and channel tile before writing.
     tokens, num_stream, hidden = streams.shape
-    if not _mhc_triton_enabled(streams) or num_stream != 4:
+    if not (streams.is_cuda or streams.device.type == _mhc_triton_device) or num_stream != 4:
         post = (2.0 * torch.sigmoid(h_post.float())).to(streams.dtype).float()
         m = torch.softmax(h_res.float().view(tokens, num_stream, num_stream), dim=-1) + eps
         for _ in range(sinkhorn_iters):
@@ -2180,18 +2178,15 @@ def _ulysses_packed_qkv_a2a(
     total_local_heads = local_q + 2 * local_kv
 
     send_buf = q.new_empty((sp_size, seq_local, total_local_heads, head_dim))
-    with stage_timer("prep_pack"):
-        send_buf[:, :, :local_q, :].copy_(q.view(seq_local, sp_size, local_q, head_dim).permute(1, 0, 2, 3))
-        send_buf[:, :, local_q : local_q + local_kv, :].copy_(k.view(seq_local, sp_size, local_kv, head_dim).permute(1, 0, 2, 3))
-        send_buf[:, :, local_q + local_kv :, :].copy_(v.view(seq_local, sp_size, local_kv, head_dim).permute(1, 0, 2, 3))
+    send_buf[:, :, :local_q, :].copy_(q.view(seq_local, sp_size, local_q, head_dim).permute(1, 0, 2, 3))
+    send_buf[:, :, local_q : local_q + local_kv, :].copy_(k.view(seq_local, sp_size, local_kv, head_dim).permute(1, 0, 2, 3))
+    send_buf[:, :, local_q + local_kv :, :].copy_(v.view(seq_local, sp_size, local_kv, head_dim).permute(1, 0, 2, 3))
 
-    with stage_timer("prep_ex"):
-        recv_buf = _sp_exchange(send_buf, sp_group, quant_scheme)
+    recv_buf = _sp_exchange(send_buf, sp_group, quant_scheme)
     del send_buf
 
     flat = recv_buf.view(sp_size * seq_local, total_local_heads, head_dim)
-    with stage_timer("prep_unpack"):
-        return flat[:, :local_q, :].contiguous(), flat[:, local_q : local_q + local_kv, :].contiguous(), flat[:, local_q + local_kv :, :].contiguous()
+    return flat[:, :local_q, :].contiguous(), flat[:, local_q : local_q + local_kv, :].contiguous(), flat[:, local_q + local_kv :, :].contiguous()
 
 
 def _ulysses_out_a2a(out: torch.Tensor, sp_group: dist.ProcessGroup, quant_scheme: str | None = None) -> torch.Tensor:
@@ -2199,12 +2194,9 @@ def _ulysses_out_a2a(out: torch.Tensor, sp_group: dist.ProcessGroup, quant_schem
     sp_size = dist.get_world_size(sp_group)
     seq_full, local_h, head_dim = out.shape
     seq_local = seq_full // sp_size
-    with stage_timer("out_pack"):
-        send_buf = out.view(sp_size, seq_local, local_h, head_dim).contiguous()
-    with stage_timer("out_ex"):
-        recv_buf = _sp_exchange(send_buf, sp_group, quant_scheme)
-    with stage_timer("out_unpack"):
-        return recv_buf.permute(1, 0, 2, 3).contiguous().view(seq_local, sp_size * local_h, head_dim)
+    send_buf = out.view(sp_size, seq_local, local_h, head_dim).contiguous()
+    recv_buf = _sp_exchange(send_buf, sp_group, quant_scheme)
+    return recv_buf.permute(1, 0, 2, 3).contiguous().view(seq_local, sp_size * local_h, head_dim)
 
 
 @triton.jit
@@ -2439,11 +2431,9 @@ def _fused_qknorm_rope_sp_prep(
     seq_local = qkv.shape[0]
     rot_d = rope.shape[-1]
     if not qkv.is_cuda or head_dim != 128 or rot_d % 2 != 0 or rot_d // 2 > 64 or head_dim - rot_d < 0 or head_dim - rot_d > 64:
-        with stage_timer("prep_norm"):
-            q, k, v = _qknorm_rope_pack_torch_fallback(qkv, q_norm_w, k_norm_w, rope, modality_ids, num_modality, num_q, num_kv, head_dim, eps, qkv.dtype)
+        q, k, v = _qknorm_rope_pack_torch_fallback(qkv, q_norm_w, k_norm_w, rope, modality_ids, num_modality, num_q, num_kv, head_dim, eps, qkv.dtype)
         if sp_size > 1 and sp_group is not None:
-            with stage_timer("prep_a2a"):
-                return _ulysses_packed_qkv_a2a(q, k, v, sp_group, quant_scheme)
+            return _ulysses_packed_qkv_a2a(q, k, v, sp_group, quant_scheme)
         return q, k, v
 
     if qkv.stride(1) != 1:
@@ -2490,10 +2480,8 @@ def _fused_sp_out_gate(
     seq_local = seq_full // sp_size
     if not out.is_cuda or head_dim != 128:
         if sp_size > 1 and sp_group is not None:
-            with stage_timer("gate_a2a"):
-                out = _ulysses_out_a2a(out, sp_group, quant_scheme)
-        with stage_timer("gate_mul"):
-            return (out.float() * torch.sigmoid(gate.float()).unsqueeze(-1)).to(out.dtype).reshape(seq_local, sp_size * local_h * head_dim)
+            out = _ulysses_out_a2a(out, sp_group, quant_scheme)
+        return (out.float() * torch.sigmoid(gate.float()).unsqueeze(-1)).to(out.dtype).reshape(seq_local, sp_size * local_h * head_dim)
 
     if gate.stride(1) != 1:
         gate = gate.contiguous()
@@ -2523,337 +2511,6 @@ def _gate_received(recv_buf, gate):
     return res
 
 
-def _attn_with_sinks_torch_chunked(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    sink_logit: torch.Tensor | None,
-    softmax_scale: float,
-    *,
-    chunk: int = 512,
-) -> torch.Tensor:
-    """Memory-bounded attention with optional per-head sink logit (NPU/CPU fallback)."""
-    total, num_heads, head_dim = q.shape
-    num_kv = k.shape[1]
-    repeat = num_heads // num_kv
-    kf = k.float().transpose(0, 1)
-    vf = v.float().transpose(0, 1)
-    if repeat > 1:
-        kf = kf.repeat_interleave(repeat, dim=0)
-        vf = vf.repeat_interleave(repeat, dim=0)
-    kt = kf.transpose(1, 2)
-    out = torch.empty((total, num_heads, head_dim), dtype=torch.float32, device=q.device)
-    for start in range(0, total, chunk):
-        end = min(start + chunk, total)
-        qh = q[start:end].float().transpose(0, 1)
-        logits = torch.bmm(qh, kt) * softmax_scale
-        if sink_logit is not None:
-            sink_col = sink_logit.float().view(num_heads, 1, 1).expand(num_heads, qh.shape[1], 1)
-            probs = torch.softmax(torch.cat([logits, sink_col], dim=-1), dim=-1)[..., :-1]
-        else:
-            probs = torch.softmax(logits, dim=-1)
-        out[start:end] = torch.bmm(probs, vf).transpose(0, 1)
-    return out.to(q.dtype)
-
-
-def _run_fa_with_sinks_npu(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    sinks_local: torch.Tensor | None,
-    used_tokens: int,
-    softmax_scale: float,
-) -> torch.Tensor:
-    """Ascend NPU attention with per-head sinks via ``npu_fused_infer_attention_score_v2``."""
-    total_tokens, num_heads, head_dim = q.shape
-    used = used_tokens if 0 < used_tokens <= total_tokens else total_tokens
-    out = q.new_zeros(total_tokens, num_heads, head_dim)
-    if used <= 0:
-        return out
-    sink_logit = None
-    if sinks_local is not None and sinks_local.numel() > 0:
-        sinks_f = sinks_local.float()
-        if sinks_f.ndim > 1:
-            sinks_f = torch.logsumexp(sinks_f, dim=0)
-        sink_logit = sinks_f.reshape(-1)
-        if sink_logit.numel() != num_heads:
-            raise ValueError(f"attention sinks must provide one logit per query head ({num_heads}), got shape {tuple(sinks_local.shape)}")
-        sink_logit = sink_logit.to(device=q.device, dtype=q.dtype).contiguous()
-    try:
-        import torch_npu
-
-        q_seg = q[:used].contiguous()
-        k_seg = k[:used].contiguous()
-        v_seg = v[:used].contiguous()
-        result = torch_npu.npu_fused_infer_attention_score_v2(
-            q_seg,
-            k_seg,
-            v_seg,
-            actual_seq_qlen=[used],
-            actual_seq_kvlen=[used],
-            learnable_sink=sink_logit,
-            num_query_heads=num_heads,
-            num_key_value_heads=k.shape[1],
-            softmax_scale=softmax_scale,
-            input_layout="TND",
-            sparse_mode=0,
-            return_softmax_lse=False,
-        )
-        out_seg = result[0] if isinstance(result, tuple) else result
-        out[:used] = out_seg.to(out.dtype)
-        return out
-    except Exception as exc:  # pragma: no cover - runtime guard
-        import warnings
-
-        warnings.warn(
-            f"npu_fused_infer_attention_score_v2 unavailable ({type(exc).__name__}: {exc}); falling back to chunked torch attention",
-            RuntimeWarning,
-        )
-    out[:used] = _attn_with_sinks_torch_chunked(q[:used], k[:used], v[:used], sink_logit, softmax_scale)
-    return out
-
-
-_RAINFUSION_FALLBACK_WARNED = False
-
-
-def _warn_rainfusion_fallback(message: str) -> None:
-    global _RAINFUSION_FALLBACK_WARNED
-    if not _RAINFUSION_FALLBACK_WARNED:
-        _RAINFUSION_FALLBACK_WARNED = True
-        import warnings
-
-        warnings.warn(f"MAGI-2 RainFusion disabled: {message}; falling back to dense attention", RuntimeWarning)
-
-
-def _rainfusion_video_block_mask(
-    q_rf: torch.Tensor,
-    k_rf: torch.Tensor,
-    v_rf: torch.Tensor,
-    *,
-    sparsity: float,
-    scale: float,
-    block_size: int,
-    dense_blocks,
-    first_frame_blocks,
-    num_heads: int,
-    num_kv: int,
-) -> torch.Tensor:
-    """Build MindIE-SD rf_v3 multi-span block mask; pool GQA K/V separately before ranking."""
-    from mindiesd.layers.flash_attn.sparse_flash_attn_rf_v2 import avgpool, get_multi_span_blockwise_mask
-
-    q_pool = avgpool(q_rf, block_size, "BSND")
-    k_pool = avgpool(k_rf, block_size, "BSND")
-    v_pool = avgpool(v_rf, block_size, "BSND")
-    if num_kv != num_heads:
-        repeat = num_heads // num_kv
-        k_pool = k_pool.repeat_interleave(repeat, dim=2)
-        v_pool = v_pool.repeat_interleave(repeat, dim=2)
-    pool = torch.cat((q_pool, k_pool, v_pool), dim=0)
-    return get_multi_span_blockwise_mask(
-        pool,
-        sparsity,
-        scale,
-        dense_blocks,
-        first_frame_blocks,
-        "BSND",
-        return_binary=True,
-        reference_plan=((), ()),
-        pool_parts=3,
-    )
-
-
-def _run_rainfusion_with_sinks(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    sinks_local: torch.Tensor | None,
-    used_tokens: int,
-    softmax_scale: float,
-    *,
-    sparsity: float = 0.8,
-    precision: str = "bf16",
-    inner_precise: int = 4,
-    block_size: int = 128,
-    video_grid: tuple[int, int, int] | None = None,
-    protect_first_frame: bool = True,
-) -> torch.Tensor:
-    """Ascend NPU MindIE-SD RainFusion (rf_v3 block-sparse) attention with per-head sinks.
-
-    The packed MAGI-2 sequence is ``[video][audio][text][refs][pad]``.  Valid rows
-    ``[:used]`` are rearranged into rf_v3 multi-span order (single video span of
-    ``latent_shape=[T, H, W]`` followed by dense audio/text/ref rows), the block
-    mask keeps ``1 - sparsity`` of KV blocks (dense + protected first-frame blocks
-    are always retained), and ``torch.ops.mindiesd.block_sparse_attention`` runs
-    with ``softmax_lse_flag=1`` so the per-head learnable sink is applied as
-    ``out * sigmoid(lse - sink_logit)``.  ``precision`` selects BF16/FP16 BSA,
-    the FP8 path (Hadamard-rotated Q/K + block-quantized E4M3 Q/K/V with FP32
-    dequant scales), or ``"mix"`` for EQBSA QMode1 (per-block INT8 Q/K +
-    per-channel FP8 E4M3 V) with the per-head sink fused inside the kernel
-    (``learnable_sink``, ``softmax_lse_flag=0``, no LSE writeback or external
-    sigmoid rescale).  Runtime/layout failures fall back to dense attention
-    with the same sinks.
-    """
-    total_tokens, num_heads, head_dim = q.shape
-    num_kv = k.shape[1]
-    used = used_tokens if 0 < used_tokens <= total_tokens else total_tokens
-    out = q.new_zeros(total_tokens, num_heads, head_dim)
-    if used <= 0:
-        return out
-
-    precision = str(precision).lower()
-    if precision not in ("bf16", "fp16", "fp8", "mix"):
-        raise ValueError(f"Unsupported MAGI-2 RainFusion precision: {precision!r}")
-    if q.device.type != "npu" or head_dim != 128 or block_size != 128:
-        _warn_rainfusion_fallback(f"requires NPU with head_dim=128 and pool_size=128 (got device={q.device.type}, head_dim={head_dim}, pool_size={block_size})")
-        return _flash_with_sinks(q, k, v, sinks_local, used_tokens, softmax_scale)
-    if video_grid is None or len(video_grid) != 3:
-        _warn_rainfusion_fallback(f"missing MAGI-2 video grid ({video_grid!r})")
-        return _flash_with_sinks(q, k, v, sinks_local, used_tokens, softmax_scale)
-    grid_t, grid_h, grid_w = (int(dim) for dim in video_grid)
-    video_tokens = grid_t * grid_h * grid_w
-    if grid_t <= 0 or grid_h <= 0 or grid_w <= 0 or video_tokens > used:
-        _warn_rainfusion_fallback(f"video grid {(grid_t, grid_h, grid_w)} inconsistent with used_tokens={used}")
-        return _flash_with_sinks(q, k, v, sinks_local, used_tokens, softmax_scale)
-    if num_kv <= 0 or num_heads % num_kv != 0:
-        _warn_rainfusion_fallback(f"invalid GQA head counts (num_heads={num_heads}, num_kv={num_kv})")
-        return _flash_with_sinks(q, k, v, sinks_local, used_tokens, softmax_scale)
-
-    sink_logit = None
-    if sinks_local is not None and sinks_local.numel() > 0:
-        sinks_f = sinks_local.float()
-        if sinks_f.ndim > 1:
-            sinks_f = torch.logsumexp(sinks_f, dim=0)
-        sink_logit = sinks_f.reshape(-1)
-        if sink_logit.numel() != num_heads:
-            raise ValueError(f"attention sinks must provide one logit per query head ({num_heads}), got shape {tuple(sinks_local.shape)}")
-
-    try:
-        import torch_npu  # noqa: F401  # Registers Ascend NPU custom ops.
-        from mindiesd.layers.flash_attn.sparse_flash_attn_rf_v2 import (
-            _multi_span_permutation,
-            _normalize_video_spans,
-        )
-
-        spans = _normalize_video_spans([{"start": 0, "latent_shape": [grid_t, grid_h, grid_w]}], used)
-        permutation, inverse, dense_blocks, first_frame_blocks = _multi_span_permutation(
-            spans,
-            used,
-            block_size,
-            "BSND",
-            q.device,
-        )
-        protected_first_frame = first_frame_blocks if protect_first_frame else set()
-        q_rf = q[:used].unsqueeze(0)[:, permutation].contiguous()
-        k_rf = k[:used].unsqueeze(0)[:, permutation].contiguous()
-        v_rf = v[:used].unsqueeze(0)[:, permutation].contiguous()
-        mask = _rainfusion_video_block_mask(
-            q_rf,
-            k_rf,
-            v_rf,
-            sparsity=float(sparsity),
-            scale=softmax_scale,
-            block_size=block_size,
-            dense_blocks=dense_blocks,
-            first_frame_blocks=protected_first_frame,
-            num_heads=num_heads,
-            num_kv=num_kv,
-        )
-        bsa_kwargs = dict(
-            block_sparse_mask=mask,
-            block_shape=[block_size, block_size],
-            q_input_layout="BNSD",
-            kv_input_layout="BNSD",
-            num_key_value_heads=num_kv,
-            scale_value=softmax_scale,
-            inner_precise=inner_precise,
-            actual_seq_lengths=[used],
-            actual_seq_lengths_kv=[used],
-            softmax_lse_flag=1,
-        )
-        if precision == "mix":
-            # EQBSA QMode1: per-block INT8 Q/K (block 64) + per-channel FP8 E4M3 V.
-            # With learnable_sink the kernel folds exp(sink - max) into the softmax
-            # denominator on the final KV tile (softmax_lse_flag=0), so there is no
-            # LSE writeback and no separate sigmoid rescale.
-            from mindiesd.layers.flash_attn.sparse_flash_attn_rf_v3 import eagle_qbsa_quant_qkv
-
-            q_q, k_q, v_q, q_scales, k_scales, v_scales = eagle_qbsa_quant_qkv(
-                q_rf,
-                k_rf,
-                v_rf,
-                block_size_q=64,
-                layout="BSND",
-            )
-            del q_rf, k_rf, v_rf
-            eqbsa_kwargs = dict(
-                query=q_q,
-                key=k_q,
-                value=v_q.view(torch.int8),
-                block_sparse_mask=mask.view(torch.int8),
-                block_shape=[block_size, block_size],
-                q_input_layout="BNSD",
-                kv_input_layout="BNSD",
-                num_key_value_heads=num_kv,
-                scale_value=softmax_scale,
-                inner_precise=inner_precise,
-                softmax_lse_flag=0,
-                actual_seq_lengths=[used],
-                actual_seq_lengths_kv=[used],
-                query_scale=q_scales,
-                key_scale=k_scales,
-                value_scale=v_scales,
-                query_dtype=torch.int8,
-                key_dtype=torch.int8,
-                value_dtype=torch_npu.float8_e4m3fn,
-                output_dtype=torch.bfloat16,
-            )
-            if sink_logit is not None:
-                eqbsa_kwargs["learnable_sink"] = sink_logit.contiguous()
-            out_bn, _ = torch.ops.mindiesd.eagle_quant_block_sparse_attention(**eqbsa_kwargs)
-            out[:used] = out_bn.transpose(1, 2)[0].index_select(0, inverse).to(q.dtype)
-            return out
-        if precision == "fp8":
-            from mindiesd.layers.flash_attn.sparse_flash_attn_rf_v3 import _fp8_quant_qkv, _get_rot_matrices
-
-            q_rot, k_rot = _get_rot_matrices(q.device, q.dtype, head_dim)
-            q8, k8, v8, q_scale, k_scale, v_scale = _fp8_quant_qkv(
-                q_rf,
-                k_rf,
-                v_rf,
-                q_rot,
-                k_rot,
-                block_size_q=block_size,
-                block_size_kv=block_size,
-                layout="BSND",
-            )
-            del q_rf, k_rf, v_rf
-            out_bn, lse = torch.ops.mindiesd.block_sparse_attention(
-                query=q8,
-                key=k8,
-                value=v8,
-                q_dequant_scale=q_scale,
-                k_dequant_scale=k_scale,
-                v_dequant_scale=v_scale,
-                **bsa_kwargs,
-            )
-        else:
-            out_bn, lse = torch.ops.mindiesd.block_sparse_attention(
-                query=q_rf.transpose(1, 2).contiguous(),
-                key=k_rf.transpose(1, 2).contiguous(),
-                value=v_rf.transpose(1, 2).contiguous(),
-                **bsa_kwargs,
-            )
-            del q_rf, k_rf, v_rf
-        attn = out_bn.float()
-        if sink_logit is not None:
-            attn = attn * torch.sigmoid(lse.float() - sink_logit.view(1, -1, 1, 1))
-        out[:used] = attn.transpose(1, 2)[0].index_select(0, inverse).to(q.dtype)
-        return out
-    except Exception as exc:  # pragma: no cover - runtime guard for missing ops/layouts
-        _warn_rainfusion_fallback(f"{type(exc).__name__}: {exc}")
-        return _flash_with_sinks(q, k, v, sinks_local, used_tokens, softmax_scale)
-
-
 @lru_cache(maxsize=1)
 def _warn_fa3_fallback():
     if is_main_process():
@@ -2869,8 +2526,6 @@ def _run_fa_with_sinks(
     used_tokens: int,
     softmax_scale: float,
 ) -> torch.Tensor:
-    if q.device.type == "npu":
-        return _run_fa_with_sinks_npu(q, k, v, sinks_local, used_tokens, softmax_scale)
     total_tokens, num_heads, head_dim = q.shape
     used = used_tokens if 0 < used_tokens <= total_tokens else total_tokens
     if used <= 0:
@@ -3067,14 +2722,6 @@ def magi2_sink_attn_qkv_op(
     sage2_load_balance: bool = True,
     sage2_sparsity: float = 0.8,
     sparse_blocks: torch.Tensor | None = None,
-    rf_sparsity: float = 0.8,
-    rf_precision: str = "bf16",
-    rf_inner_precise: int = 4,
-    rf_block_size: int = 128,
-    video_grid_t: int = 0,
-    video_grid_h: int = 0,
-    video_grid_w: int = 0,
-    rf_protect_first_frame: bool = True,
 ) -> torch.Tensor:
     sp_group = _get_process_group(sp_group_key)
     sinks_arg = sinks_local if sinks_local.numel() > 0 else None
@@ -3083,41 +2730,22 @@ def magi2_sink_attn_qkv_op(
         if peers == num_kv and peers > 1 and num_q % (peers * sp_head_chunk) == 0 and head_dim == 128 and qkv.is_cuda and 64 <= rope.size(-1) <= 128 and rope.size(-1) % 2 == 0:
             send = _pack_sp_heads(qkv.contiguous(), q_norm_w, k_norm_w, rope, modality_ids, num_modality, num_q, num_kv, head_dim, eps, peers)
             return _pipelined_sp_attention(send, gate, sinks_arg, used_tokens, softmax_scale, sp_group, seq_p_quant_scheme, sp_head_chunk, scale_candidates)
-    with stage_timer("attn_prep"):
-        q, k, v = _fused_qknorm_rope_sp_prep(qkv, q_norm_w, k_norm_w, rope, modality_ids, num_modality, num_q, num_kv, head_dim, eps, sp_group, seq_p_quant_scheme)
-    with stage_timer("attn_kernel"):
-        if attn_type == "flash_attn3":
-            out = _flash_with_sinks(q, k, v, sinks_arg, used_tokens, softmax_scale)
-        elif attn_type in ("sage_attn2", "sage_attn2_triton"):
-            out = _run_sage_with_sinks(q, k, v, sinks_arg, used_tokens, softmax_scale, sp_group, use_triton=attn_type == "sage_attn2_triton", load_balance=sage2_load_balance)
-        elif attn_type == "sage_attn2_sparse":
-            _ensure_triton_allocator(q.device)
-            out = get_magi2_sage_attn2_sparse()(q, k, v, sinks_arg, used_tokens, softmax_scale, sparsity=sage2_sparsity, protected=sparse_blocks)
-        elif attn_type == "flashinfer_nvfp4":
-            from lightx2v.common.ops.attn.flashinfer_nvfp4 import flashinfer_nvfp4_with_sinks
+    q, k, v = _fused_qknorm_rope_sp_prep(qkv, q_norm_w, k_norm_w, rope, modality_ids, num_modality, num_q, num_kv, head_dim, eps, sp_group, seq_p_quant_scheme)
+    if attn_type == "flash_attn3":
+        out = _flash_with_sinks(q, k, v, sinks_arg, used_tokens, softmax_scale)
+    elif attn_type in ("sage_attn2", "sage_attn2_triton"):
+        out = _run_sage_with_sinks(q, k, v, sinks_arg, used_tokens, softmax_scale, sp_group, use_triton=attn_type == "sage_attn2_triton", load_balance=sage2_load_balance)
+    elif attn_type == "sage_attn2_sparse":
+        _ensure_triton_allocator(q.device)
+        out = get_magi2_sage_attn2_sparse()(q, k, v, sinks_arg, used_tokens, softmax_scale, sparsity=sage2_sparsity, protected=sparse_blocks)
+    elif attn_type == "flashinfer_nvfp4":
+        from lightx2v.common.ops.attn.flashinfer_nvfp4 import flashinfer_nvfp4_with_sinks
 
-            out = flashinfer_nvfp4_with_sinks(q, k, v, sinks_arg, used_tokens, softmax_scale, candidates=scale_candidates)
-        elif attn_type in ("rainfusion", "rainfusion_attn", "mindie_rainfusion", "rf_v3"):
-            out = _run_rainfusion_with_sinks(
-                q,
-                k,
-                v,
-                sinks_arg,
-                used_tokens,
-                softmax_scale,
-                sparsity=rf_sparsity,
-                precision=rf_precision,
-                inner_precise=rf_inner_precise,
-                block_size=rf_block_size,
-                video_grid=(video_grid_t, video_grid_h, video_grid_w),
-                protect_first_frame=rf_protect_first_frame,
-            )
-        else:
-            raise ValueError(f"Unsupported MAGI-2 attn_type: {attn_type!r}")
+        out = flashinfer_nvfp4_with_sinks(q, k, v, sinks_arg, used_tokens, softmax_scale, candidates=scale_candidates)
+    else:
+        raise ValueError(f"Unsupported MAGI-2 attn_type: {attn_type!r}")
     del q, k, v
-    with stage_timer("attn_gate"):
-        out_gate = _fused_sp_out_gate(out, gate, sp_group, seq_p_quant_scheme)
-    return out_gate
+    return _fused_sp_out_gate(out, gate, sp_group, seq_p_quant_scheme)
 
 
 @magi2_sink_attn_qkv_op.register_fake
@@ -3144,14 +2772,6 @@ def _magi2_sink_attn_qkv_fake(
     sage2_load_balance: bool = True,
     sage2_sparsity: float = 0.8,
     sparse_blocks: torch.Tensor | None = None,
-    rf_sparsity: float = 0.8,
-    rf_precision: str = "bf16",
-    rf_inner_precise: int = 4,
-    rf_block_size: int = 128,
-    video_grid_t: int = 0,
-    video_grid_h: int = 0,
-    video_grid_w: int = 0,
-    rf_protect_first_frame: bool = True,
 ) -> torch.Tensor:
     return qkv.new_empty((qkv.shape[0], num_q * head_dim))
 

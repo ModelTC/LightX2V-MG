@@ -1,6 +1,6 @@
 import re
 
-try:  # optional: HEIF/HEIC detection only; NPU images may omit pillow-heif
+try:  # HEIF/HEIC detection is optional.
     from pillow_heif import get_file_mimetype
 except ImportError:  # pragma: no cover - environment dependent
     get_file_mimetype = None

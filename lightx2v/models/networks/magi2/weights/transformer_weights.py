@@ -17,6 +17,7 @@ from lightx2v.models.networks.magi2.weights.common import (
     make_fp32_rms_weight,
     make_tensor_weight,
 )
+from lightx2v_platform.ops.magi2 import get_extension
 
 # ---------------------------------------------------------------------------
 # Official MAGI-2 Transformer WeightModules
@@ -48,10 +49,7 @@ class Magi2OfficialAttentionWeights(WeightModule):
         super().__init__()
         self.num_modality = num_modality
         qkv_out = (arch.num_attention_heads + 2 * arch.num_query_groups) * arch.head_dim
-        # Optional QKV/O projection quantization override (e.g. "mxfp8-npu" W8A8
-        # for linear_qkv / linear_proj) without changing the rest of the DiT.
-        attn_quant_scheme = config.get("attn_quant_scheme")
-        qkvo_config = dict(config, dit_quant_scheme=attn_quant_scheme) if attn_quant_scheme else config
+        projection_weights = get_extension("weights", "projection_weights", Magi2ModalityLinearWeights)
 
         self.add_module("pre_norm", make_fp32_rms_weight(f"{prefix}.pre_norm.weight", create_cuda_buffer=create_cuda_buffer))
         self.add_module("q_norm", make_fp32_rms_weight(f"{prefix}.q_norm.weight", create_cuda_buffer=create_cuda_buffer))
@@ -59,8 +57,8 @@ class Magi2OfficialAttentionWeights(WeightModule):
         self.register_parameter("sinks", make_tensor_weight(f"{prefix}.attn.sinks", create_cuda_buffer=create_cuda_buffer))
         self.add_module(
             "linear_qkv",
-            Magi2ModalityLinearWeights(
-                qkvo_config,
+            projection_weights(
+                config,
                 f"{prefix}.linear_qkv.weight",
                 out_features=qkv_out,
                 num_modality=num_modality,
@@ -80,8 +78,8 @@ class Magi2OfficialAttentionWeights(WeightModule):
         )
         self.add_module(
             "linear_proj",
-            Magi2ModalityLinearWeights(
-                qkvo_config,
+            projection_weights(
+                config,
                 f"{prefix}.linear_proj.weight",
                 out_features=arch.hidden_size,
                 num_modality=num_modality,
@@ -122,6 +120,11 @@ class Magi2BlockWeights(WeightModule):
             ),
         )
         if self.is_moe_layer:
+            make_moe = get_extension("weights", "moe_weights")
+            mlp = make_moe(layer_idx, config, arch, create_cuda_buffer=create_cuda_buffer) if make_moe is not None else None
+            if mlp is not None:
+                self.add_module("mlp", mlp)
+                return
             self.add_module(
                 "mlp",
                 Magi2MoEMLPWeights(
@@ -133,8 +136,6 @@ class Magi2BlockWeights(WeightModule):
                     shared_inter=arch.moe_shared_expert_intermediate_size,
                     modality_inter=arch.moe_modality_expert_intermediate_size,
                     create_cuda_buffer=create_cuda_buffer,
-                    moe_backend=config.get("magi2_moe_backend", "native"),
-                    layer_idx=layer_idx,
                 ),
             )
         else:

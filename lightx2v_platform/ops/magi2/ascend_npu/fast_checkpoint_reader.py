@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import os
 import struct
+from threading import Lock
 
 import torch
 
@@ -30,6 +31,7 @@ _CHUNK = 32 << 20
 _DTYPE_MAP = {
     "BF16": torch.bfloat16,
     "F16": torch.float16,
+    "F8_E4M3": torch.float8_e4m3fn,
     "F32": torch.float32,
     "F64": torch.float64,
     "I8": torch.int8,
@@ -48,7 +50,7 @@ class FastSafetensorsReader:
         self._headers: dict[str, tuple[dict, int]] = {}
         self._fds: dict[tuple[str, bool], int] = {}
         self._direct_ok: dict[str, bool] = {}
-        self.bytes_read = 0
+        self._fd_lock = Lock()
 
     # ------------------------------------------------------------------ metadata
     def _header(self, path: str) -> tuple[dict, int]:
@@ -63,19 +65,11 @@ class FastSafetensorsReader:
 
     def _fd(self, path: str, direct: bool) -> int:
         key = (path, direct)
-        fd = self._fds.get(key)
-        if fd is None:
-            flags = os.O_RDONLY | (getattr(os, "O_DIRECT", 0) if direct else 0)
-            fd = os.open(path, flags)
-            self._fds[key] = fd
-        return fd
-
-    def _close_path(self, path: str) -> None:
-        for key in [k for k in self._fds if k[0] == path]:
-            try:
-                os.close(self._fds.pop(key))
-            except OSError:
-                pass
+        with self._fd_lock:
+            if key not in self._fds:
+                flags = os.O_RDONLY | (getattr(os, "O_DIRECT", 0) if direct else 0)
+                self._fds[key] = os.open(path, flags)
+            return self._fds[key]
 
     def tensor_nbytes(self, path: str, name: str, row_range: tuple[int, int] | None = None) -> int:
         header, _ = self._header(path)
@@ -120,8 +114,8 @@ class FastSafetensorsReader:
                 return self._read_direct(path, off, nbytes, dtype, out_shape, itemsize)
             except OSError:
                 # Filesystem does not support O_DIRECT (e.g. NFS): fall back to buffered preadv.
+                # Concurrent reads may still hold this descriptor. Close it after the pool drains.
                 self._direct_ok[path] = False
-                self._close_path(path)
         return self._read_buffered(path, off, nbytes, dtype, out_shape, itemsize)
 
     def _read_direct(self, path, off, nbytes, dtype, out_shape, itemsize):
@@ -143,7 +137,6 @@ class FastSafetensorsReader:
                 pos += got
         finally:
             mv.release()
-        self.bytes_read += nbytes
         view = buf[aoff + pad : aoff + pad + nbytes]
         return view.view(dtype).view(out_shape)
 
@@ -161,7 +154,6 @@ class FastSafetensorsReader:
                 pos += got
         finally:
             mv.release()
-        self.bytes_read += nbytes
         return buf.view(dtype).view(out_shape)
 
     def close(self) -> None:

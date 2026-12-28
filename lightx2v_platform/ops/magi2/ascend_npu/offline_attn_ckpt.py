@@ -33,7 +33,7 @@ import torch
 from loguru import logger
 from safetensors import safe_open
 
-from lightx2v.models.networks.magi2.offline_quant_ckpt import build_key_index, resolve_quant_dir
+from .offline_quant_ckpt import build_key_index, resolve_quant_dir
 
 _ATTN_PROJS = ("q_proj", "k_proj", "v_proj", "linear_proj")
 

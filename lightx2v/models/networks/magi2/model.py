@@ -6,7 +6,6 @@ from __future__ import annotations
 import torch
 import torch.distributed as dist
 
-from lightx2v.models.networks.magi2._stage_timer import stage_timer
 from lightx2v.models.networks.magi2.arch_config import Magi2ArchConfig
 from lightx2v.models.networks.magi2.base_model import Magi2BaseModel
 from lightx2v.models.networks.magi2.checkpoint_io import (
@@ -101,18 +100,15 @@ class Magi2Model(_ModelBase):
         """Predict (video_velocity [V, 48] fp32, audio_velocity [A, 64] fp32) for one Euler step."""
 
         def run_once() -> tuple[torch.Tensor, torch.Tensor | None]:
-            with stage_timer("pre_infer"):
-                pre_out = self.pre_infer.infer(
-                    self.pre_weight,
-                    seq=seq,
-                    video_tokens=video_tokens,
-                    video_t_per_frame=video_t_per_frame,
-                    audio_tokens=audio_tokens,
-                    audio_t=audio_t,
-                )
-            with stage_timer("xformer"):
-                streams = self.transformer_infer.infer(self.transformer_weights, pre_out)
-            with stage_timer("post_infer"):
-                return self.post_infer.infer(self.post_weight, streams, seq=seq)
+            pre_out = self.pre_infer.infer(
+                self.pre_weight,
+                seq=seq,
+                video_tokens=video_tokens,
+                video_t_per_frame=video_t_per_frame,
+                audio_tokens=audio_tokens,
+                audio_t=audio_t,
+            )
+            streams = self.transformer_infer.infer(self.transformer_weights, pre_out)
+            return self.post_infer.infer(self.post_weight, streams, seq=seq)
 
         return self._run_with_residency(run_once)

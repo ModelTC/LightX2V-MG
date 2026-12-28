@@ -10,6 +10,7 @@ import time
 from collections import defaultdict
 from collections.abc import Callable, MutableMapping
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from dataclasses import dataclass, fields
 from typing import Any, Iterator
 
@@ -565,39 +566,11 @@ def stream_magi2_units(
     pin_cpu: bool = True,
     pin_expert_down_blocks: int = 0,
     max_workers: int = 8,
-    moe_backend: str = "native",
-    moe_offline_dir: str | None = None,
-    attn_offline_dir: str | None = None,
-    fast_load: bool = False,
+    checkpoint_adapter=None,
     validate_unit: Callable[[dict[str, torch.Tensor]], None] | None = None,
     pin_host_unit: Callable[[dict[str, torch.Tensor], ThreadPoolExecutor], None] | None = None,
 ) -> Iterator[tuple[str, dict[str, torch.Tensor] | _UnpinnedCPUWeightMap]]:
-    """Stream checkpoint unit-by-unit (pre_adapter, blocks.0..N-1, post_adapter) for WeightModule.load().
-
-    ``fast_load=True`` (or env ``MAGI2_FAST_LOAD=1``) replaces the mmap-backed
-    ``safe_open`` reads with :class:`FastSafetensorsReader` (aligned ``preadv`` /
-    ``O_DIRECT`` straight into the destination tensors) and overlaps the next
-    unit's reads with the current unit's layout prep and ``WeightModule.load``.
-
-    ``moe_backend="mindie_fused"`` (official mode only) converts the raw BF16
-    MoE tensors of each MoE block into the packed MXFP4/MXFP8 layout expected
-    by MindIE-SD ``fused_mhmoe`` (``blocks.N.mlp.mindie.*``) while streaming.
-    ``moe_backend="mindie_fused_w8a8"`` converts every routed and shared/modality
-    MoE tensor to OCP MXFP8 instead (all-W8A8 ``local_moe_ffn_w8a8`` path).
-    ``moe_backend="mindie_fused_bf16"`` keeps BF16 and emits the MindIE d512
-    BF16 kernel layout instead (transposed routed weights + stacked shared).
-    Quantization logic lives entirely in LightX2V.
-
-    When ``moe_offline_dir`` is given (msModelSlim offline quantized checkpoint produced
-    by ``offline_quant_ckpt.OfflineMindieMoeLoader``), the raw BF16 MoE tensors are not
-    read from ``checkpoint_dir``; instead the packed quantized leaves are loaded from the
-    offline checkpoint for the local EP row shard (``mindie_fused`` = mixed W4A4/W8A8,
-    ``mindie_fused_w8a8`` = all W8A8).
-    """
-    if moe_backend not in ("native", "mindie_fused", "mindie_fused_w8a8", "mindie_fused_bf16"):
-        raise ValueError(f"Unsupported MAGI-2 moe_backend: {moe_backend!r}")
-    if moe_backend != "native" and mode != "official":
-        raise ValueError("magi2_moe_backend='mindie_fused*' is only supported with the official MAGI-2 loader")
+    """Stream checkpoint unit-by-unit (pre_adapter, blocks.0..N-1, post_adapter) for WeightModule.load()."""
     if mode == "official":
         key_fn = map_official_key
         is_fp32_fn = is_official_fp32_key
@@ -633,121 +606,10 @@ def stream_magi2_units(
         streamed = [i for i in arch_config.moe_layers if not resident_block_indices or i not in resident_block_indices]
         pinned_down = {streamed[i] for i in uniform_resident_indices(len(streamed), pin_expert_down_blocks)}
     mm_set = set(arch_config.mm_layers)
-    moe_set = set(getattr(arch_config, "moe_layers", ()))
     num_modality = arch_config.num_modality
-    if moe_backend != "native":
-        from lightx2v.models.networks.magi2.mindie_fused_mhmoe import (
-            prepare_mindie_bf16_moe_unit,
-            quantize_mindie_moe_unit,
-            quantize_mindie_w8a8_moe_unit,
-            validate_mindie_official_arch,
-        )
-
-        validate_mindie_official_arch(arch_config)
-        mindie_moe_head_dim = arch_config.split_merge_dim // arch_config.moe_num_heads
-        logger.info(
-            f"[magi2] mindie MoE backend ({moe_backend}): preparing local BF16 MoE shard while streaming from "
-            f"{checkpoint_dir} (ep_rank={shard.ep_rank}, "
-            f"local_rows={None if shard.row_range is None else shard.row_range[1] - shard.row_range[0]})"
-        )
-    offline_loader = None
-    if moe_offline_dir is not None:
-        if moe_backend not in ("mindie_fused", "mindie_fused_w8a8"):
-            raise ValueError(f"moe_offline_dir is only supported with moe_backend='mindie_fused' (mixed) or 'mindie_fused_w8a8' (all W8A8), got {moe_backend!r}")
-        from lightx2v.models.networks.magi2.offline_quant_ckpt import OfflineMindieMoeLoader
-
-        offline_kind = "w8a8" if moe_backend == "mindie_fused_w8a8" else "mixed"
-        offline_loader = OfflineMindieMoeLoader(
-            moe_offline_dir,
-            arch_config=arch_config,
-            ep_row_range=shard.row_range,
-            kind=offline_kind,
-            max_workers=int(max_workers),
-        )
-        # Raw BF16 MoE tensors are replaced by the offline quantized leaves; skip reading them from base.
-        raw_moe_suffixes = (
-            "mlp.moe_mlp.experts.w13_weight",
-            "mlp.moe_mlp.experts.w2",
-            "mlp.shared_expert_fc1.weight",
-            "mlp.shared_expert_fc2.weight",
-            "mlp.modality_specific_shared_expert_fc1.weight",
-            "mlp.modality_specific_shared_expert_fc2.weight",
-        )
-        for b in moe_set:
-            uname = f"blocks.{b}"
-            drop = {f"{uname}.{sfx}" for sfx in raw_moe_suffixes}
-            for path in list(units[uname].keys()):
-                kept = [(sn, tn) for (sn, tn) in units[uname][path] if tn not in drop]
-                if kept:
-                    units[uname][path] = kept
-                else:
-                    del units[uname][path]
-        logger.info(f"[magi2] offline MoE quant checkpoint: kind={offline_kind} ckpt={moe_offline_dir} rows={shard.row_range} moe_layers={len(moe_set)}")
-
-    attn_loader = None
-    if attn_offline_dir is not None:
-        if mode != "official":
-            raise ValueError("attn_offline_dir is only supported for the official MAGI-2 loader")
-        from lightx2v.models.networks.magi2.offline_attn_ckpt import OfflineAttnQuantLoader
-
-        attn_loader = OfflineAttnQuantLoader(attn_offline_dir, arch_config=arch_config, max_workers=int(max_workers))
-        # Attention QKV/O projections are loaded from the offline MXFP8 checkpoint instead of
-        # the base BF16 checkpoint; drop those base tensors from the read plan.
-        attn_drop_suffixes = {"attention.linear_qkv.weight", "attention.linear_proj.weight"}
-        dropped_attn = 0
-        for b in range(int(arch_config.num_layers)):
-            uname = f"blocks.{b}"
-            if uname not in units:
-                continue
-            block_units = units[uname]
-            for path in list(block_units.keys()):
-                kept = []
-                for src_name, tgt_name in block_units[path]:
-                    suffix = tgt_name[len(uname) + 1 :] if tgt_name.startswith(uname + ".") else ""
-                    if suffix in attn_drop_suffixes:
-                        dropped_attn += 1
-                        continue
-                    kept.append((src_name, tgt_name))
-                if kept:
-                    block_units[path] = kept
-                else:
-                    del block_units[path]
-        logger.info(f"[magi2] offline attention quant checkpoint: ckpt={attn_offline_dir} dropped {dropped_attn} base BF16 attention keys")
-
     unit_names = sorted(units, key=unit_sort_key)
     total_units = len(unit_names)
     t_start = time.perf_counter()
-    try:
-        _rank = dist.get_rank() if (dist.is_available() and dist.is_initialized()) else int(os.environ.get("RANK", "-1"))
-    except Exception:
-        _rank = os.environ.get("RANK", "?")
-    _slow_s = float(os.environ.get("MAGI2_LAYER_LOAD_SLOW_S", "60"))
-    logger.info(f"[magi2] stream_magi2_units: mode={mode} ckpt={checkpoint_dir} torch_threads={torch.get_num_threads()} OMP_NUM_THREADS={os.environ.get('OMP_NUM_THREADS')}")
-    _n_layer_slow = 0
-    _layer_times: list[tuple[str, float]] = []
-
-    fast_env = os.environ.get("MAGI2_FAST_LOAD", "").strip().lower() in ("1", "true", "yes", "on")
-    fast_reader = None
-    fast_pool = None
-    if fast_load or fast_env:
-        from lightx2v.models.networks.magi2.fast_checkpoint_reader import FastSafetensorsReader
-
-        fast_reader = FastSafetensorsReader()
-        fast_io_workers = max(8, int(max_workers))
-        fast_pool = ThreadPoolExecutor(max_workers=fast_io_workers)
-        if is_rank0:
-            logger.info(f"[magi2] fast weight load: preadv/O_DIRECT reader, io_workers={fast_io_workers}, unit-prefetch window=2")
-
-    def submit_fast_unit(uname: str):
-        flat = []
-        for path, entries in units[uname].items():
-            for source_name, target_name in entries:
-                row_range = shard.row_range if (ep_suffixes and target_name.removesuffix("_scale").endswith(ep_suffixes)) else None
-                nbytes = fast_reader.tensor_nbytes(path, source_name, row_range)
-                flat.append((nbytes, path, source_name, target_name, row_range))
-        # Largest tensors first so the I/O queue is saturated immediately.
-        flat.sort(key=lambda item: item[0], reverse=True)
-        return [(target_name, fast_pool.submit(fast_reader.read, path, source_name, row_range)) for _, path, source_name, target_name, row_range in flat]
 
     def read_shard(item: tuple[str, list[tuple[str, str]]]) -> dict[str, torch.Tensor]:
         path, entries = item
@@ -758,10 +620,10 @@ def stream_magi2_units(
                 out[target_name] = _read_rows(handle, source_name, row_range=row_range)
         return out
 
-    pending_fast = None
-    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+    with ExitStack() as stack, ThreadPoolExecutor(max_workers=max_workers) as pool:
+        # A platform may replace checkpoint leaves and optionally prefetch each unit.
+        prefetched = checkpoint_adapter.prepare(units, unit_names, ep_suffixes, stack) if checkpoint_adapter is not None else None
         for unit_idx, uname in enumerate(unit_names, start=1):
-            t_unit0 = time.perf_counter()
             unit_by_shard = units[uname]
             block_idx: int | None = int(uname.split(".", 1)[1]) if uname.startswith("blocks.") else None
             if resident_block_indices is not None:
@@ -771,48 +633,22 @@ def stream_magi2_units(
                 unit_device = device
 
             raw: dict[str, torch.Tensor] = {}
-            if fast_reader is not None:
-                cur_fast = pending_fast if pending_fast is not None else submit_fast_unit(uname)
-                pending_fast = None
-                if unit_idx < total_units:
-                    # Overlap the next unit's device reads with this unit's prep/load.
-                    pending_fast = submit_fast_unit(unit_names[unit_idx])
-                for target_name, fut in cur_fast:
-                    raw[target_name] = fut.result()
+            if prefetched is not None:
+                raw = next(prefetched)
             elif len(unit_by_shard) == 1:
                 raw.update(read_shard(next(iter(unit_by_shard.items()))))
             else:
                 for shard_state in pool.map(read_shard, unit_by_shard.items()):
                     raw.update(shard_state)
 
-            t_read = time.perf_counter()
             if mode == "preview":
                 raw = _relayout_preview_experts(raw)
 
             if validate_unit is not None:
                 validate_unit(raw)
 
-            # MindIE fused MoE: consume the raw BF16 MoE tensors of MoE blocks and
-            # produce packed MXFP4/MXFP8 uint8 tensors (CPU quantization, then moved).
-            packed_unit: dict[str, torch.Tensor] = {}
-            if block_idx is not None and block_idx in moe_set and moe_backend != "native":
-                if offline_loader is not None:
-                    packed_unit = {f"blocks.{block_idx}.mlp.mindie.{leaf}": t for leaf, t in offline_loader.load_layer(block_idx, with_log=(block_idx % 8 == 0)).items()}
-                else:
-                    prepare_kwargs = dict(
-                        prefix=f"blocks.{block_idx}.mlp",
-                        hidden_size=arch_config.hidden_size,
-                        moe_head_dim=mindie_moe_head_dim,
-                        intermediate_size=arch_config.moe_expert_intermediate_size,
-                        num_modality=num_modality,
-                    )
-                    if moe_backend == "mindie_fused":
-                        packed_unit = quantize_mindie_moe_unit(raw, **prepare_kwargs)
-                    elif moe_backend == "mindie_fused_w8a8":
-                        packed_unit = quantize_mindie_w8a8_moe_unit(raw, **prepare_kwargs)
-                    else:
-                        packed_unit = prepare_mindie_bf16_moe_unit(raw, **prepare_kwargs)
-
+            # Consume any platform-specific tensors before the native layout conversions.
+            packed = checkpoint_adapter.pack(block_idx, raw) if checkpoint_adapter is not None else None
             unit_dict: dict[str, torch.Tensor] = {}
             for name in list(raw.keys()):
                 tensor = raw.pop(name)
@@ -846,55 +682,16 @@ def stream_magi2_units(
 
                 unit_dict[name] = tensor.to(device=unit_device, dtype=dtype)
             del raw
-            for name, tensor in packed_unit.items():
-                unit_dict[name] = tensor if unit_device.type == "cpu" else tensor.to(device=unit_device)
-            del packed_unit
+            if packed:
+                unit_dict.update({name: tensor.to(device=unit_device) for name, tensor in packed.items()})
+            del packed
 
-            if attn_loader is not None and block_idx is not None:
-                for rel_name, tensor in attn_loader.load_layer(block_idx, with_log=(block_idx % 8 == 0)).items():
-                    full_name = f"blocks.{block_idx}.{rel_name}"
-                    unit_dict[full_name] = tensor if unit_device.type == "cpu" else tensor.to(device=unit_device)
-
-            t_prep = time.perf_counter()
-            _unit_bytes = sum(t.numel() * t.element_size() for t in unit_dict.values())
-            _n_tensors = len(unit_dict)
             if unit_device.type == "cpu" and (not pin_cpu or pin_host_unit is not None):
                 if pin_cpu:
                     pin_host_unit(unit_dict, pool)
                 yield uname, _UnpinnedCPUWeightMap(unit_dict)
             else:
                 yield uname, unit_dict
-            t_done = time.perf_counter()
-
-            _read_s = t_read - t_unit0
-            _prep_s = t_prep - t_read
-            _load_s = t_done - t_prep
-            _total_s = t_done - t_unit0
-            _layer_times.append((uname, _total_s))
-            logger.info(
-                f"[magi2][layer-load] rank={_rank} unit={uname} read={_read_s:.2f}s prep={_prep_s:.2f}s "
-                f"load={_load_s:.2f}s total={_total_s:.2f}s tensors={_n_tensors} bytes={_unit_bytes / (1024**3):.2f}GiB "
-                f"cum={time.perf_counter() - t_start:.1f}s"
-            )
-            if _total_s > _slow_s:
-                _n_layer_slow += 1
-                logger.warning(f"[magi2][layer-load][SLOW] rank={_rank} unit={uname} total={_total_s:.2f}s > {_slow_s:.0f}s (read={_read_s:.2f}s prep={_prep_s:.2f}s load={_load_s:.2f}s)")
 
             if is_rank0 and (unit_idx % 10 == 0 or unit_idx == total_units):
                 logger.info(f"[magi2] loaded {unit_idx}/{total_units} units ({uname}) from {checkpoint_dir} in {time.perf_counter() - t_start:.1f}s")
-
-    if _layer_times:
-        _slow_items = [(u, t) for u, t in _layer_times if t > _slow_s]
-        _top = sorted(_layer_times, key=lambda x: x[1], reverse=True)[:5]
-        _top_txt = ", ".join(f"{u}:{t:.2f}s" for u, t in _top)
-        logger.info(
-            f"[magi2][layer-load][summary] rank={_rank} units={len(_layer_times)} "
-            f"sum={sum(t for _, t in _layer_times):.1f}s max={_top[0][1]:.2f}s({_top[0][0]}) "
-            f"slow_over_{_slow_s:.0f}s={len(_slow_items)} top5=[{_top_txt}]"
-        )
-    if fast_reader is not None:
-        logger.info(
-            f"[magi2] fast weight load done: rank={_rank} reader_workers={fast_pool._max_workers} direct_bytes={fast_reader.bytes_read / (1024**3):.1f}GiB wall={time.perf_counter() - t_start:.1f}s"
-        )
-        fast_pool.shutdown(wait=False, cancel_futures=True)
-        fast_reader.close()

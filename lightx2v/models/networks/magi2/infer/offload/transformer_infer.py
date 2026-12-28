@@ -3,18 +3,13 @@
 
 from __future__ import annotations
 
-import os
-import time
-
 import torch
-from loguru import logger
 
 from lightx2v.models.networks.magi2.infer.transformer_infer import (
     Magi2PreviewTransformerInfer,
     Magi2RefinerTransformerInfer,
     Magi2TransformerInfer,
 )
-from lightx2v.models.networks.magi2.mindie_fused_mhmoe import begin_mhmoe_step
 from lightx2v_platform.base.global_var import AI_DEVICE
 from lightx2v_platform.ops.magi2.offload import EventSlotWeightAsyncStreamManager
 
@@ -24,12 +19,11 @@ torch_device_module = getattr(torch, AI_DEVICE)
 class _SlotGraphs:
     """Capture compute only. Slot prefetch and its ready/free events stay on the host."""
 
-    def __init__(self, streams, rope, ids, used, video_grid=None, sparse_blocks=None):
+    def __init__(self, streams, rope, ids, used, sparse_blocks):
         self.state = torch.empty_like(streams)
         self.rope = torch.empty_like(rope)
         self.ids = ids
         self.used = used
-        self.video_grid = video_grid
         self.sparse_blocks = sparse_blocks
         self.pool = torch.cuda.graph_pool_handle()
         self.graphs = {}
@@ -39,14 +33,14 @@ class _SlotGraphs:
         key = id(slot)
         if key not in self.warmed:
             self.warmed.add(key)
-            return infer.run_block(idx, slot, state, self.rope, self.ids, self.used, self.video_grid, self.sparse_blocks)
+            return infer.run_block(idx, slot, state, self.rope, self.ids, self.used, self.sparse_blocks)
         if state is not self.state:
             self.state.copy_(state)
         if key not in self.graphs:
             graph = torch.cuda.CUDAGraph()
             # Scratch is shared across serial replays. No graph output escapes the pool.
             with torch.cuda.graph(graph, pool=self.pool):
-                self.state.copy_(infer.run_block(idx, slot, self.state, self.rope, self.ids, self.used, self.video_grid, self.sparse_blocks))
+                self.state.copy_(infer.run_block(idx, slot, self.state, self.rope, self.ids, self.used, self.sparse_blocks))
             self.graphs[key] = graph
         self.graphs[key].replay()
         return self.state
@@ -116,7 +110,6 @@ class _Magi2TwoFamilyOffloadMixin:
         super().close()
 
     def _run_two_family_offload(self, block_weights, state: torch.Tensor, step_args: tuple) -> torch.Tensor:
-        begin_mhmoe_step()
         blocks = block_weights.blocks
         resident = block_weights.resident_block_indices
         if not self._family_managers:
@@ -135,21 +128,11 @@ class _Magi2TwoFamilyOffloadMixin:
 
         assigned: dict[int, tuple[list[int], EventSlotWeightAsyncStreamManager, int]] = {}
         cursors: dict[int, int] = {}
-        t_loop0 = time.perf_counter()
-        t_prefetch = 0.0
-        t_wait_call = 0.0
-        t_run = 0.0
-        t_wait_sync = 0.0
-        n_prefetch = 2 * len(self._family_managers)
-        wait_pairs = []
-        _prof_on = os.environ.get("MAGI2_STAGE_TIMER", "0") == "1"
         for indices, mgr in self._family_managers:
             count = min(2, len(indices))
             for slot_idx in range(count):
                 b_idx = indices[slot_idx]
-                _t = time.perf_counter()
                 _prefetch(mgr, slot_idx, slot_idx, indices)
-                t_prefetch += time.perf_counter() - _t
                 assigned[b_idx] = (indices, mgr, slot_idx)
             cursors[id(mgr)] = count
 
@@ -159,63 +142,18 @@ class _Magi2TwoFamilyOffloadMixin:
                     state = self.run_block(block_idx, blocks[block_idx], state, *step_args)
                     continue
                 indices, mgr, slot_idx = assigned.pop(block_idx)
-                _ev0 = None
-                if _prof_on:
-                    try:
-                        _ev0 = torch.npu.Event(enable_timing=True)
-                        _ev0.record(self.compute_stream)
-                    except Exception:
-                        _ev0 = None
-                _t = time.perf_counter()
                 slot = mgr.wait_ready(slot_idx, stream=self.compute_stream)
-                t_wait_call += time.perf_counter() - _t
-                if _ev0 is not None:
-                    try:
-                        _ev1 = torch.npu.Event(enable_timing=True)
-                        _ev1.record(self.compute_stream)
-                        wait_pairs.append((_ev0, _ev1))
-                    except Exception:
-                        pass
-                _t = time.perf_counter()
                 if self._slot_graphs is None:
                     state = self.run_block(block_idx, slot, state, *step_args)
                 else:
                     state = self._slot_graphs.run(self, block_idx, slot, state)
-                t_run += time.perf_counter() - _t
                 mgr.record_free(slot_idx, stream=self.compute_stream)
                 next_pos = cursors[id(mgr)]
                 if next_pos < len(indices):
                     next_idx = indices[next_pos]
                     cursors[id(mgr)] = next_pos + 1
-                    _t = time.perf_counter()
                     _prefetch(mgr, slot_idx, next_pos, indices)
-                    t_prefetch += time.perf_counter() - _t
-                    n_prefetch += 1
                     assigned[next_idx] = (indices, mgr, slot_idx)
-            t_loop = time.perf_counter() - t_loop0
-            wait_ev_stream_ms = -1.0
-            if wait_pairs:
-                try:
-                    self.compute_stream.synchronize()
-                    wait_ev_stream_ms = sum(float(a.elapsed_time(b)) for a, b in wait_pairs)
-                except Exception:
-                    wait_ev_stream_ms = -2.0
-            try:
-                from lightx2v.utils.parallel import is_main_process
-
-                if is_main_process():
-                    logger.info(
-                        "[offload-host] prefetch={:.3f}s wait_call={:.3f}s run_enqueue={:.3f}s loop={:.3f}s n_prefetch={} n_wait={} wait_stream_sum={:.3f}ms",
-                        t_prefetch,
-                        t_wait_call,
-                        t_run,
-                        t_loop,
-                        n_prefetch,
-                        len(wait_pairs),
-                        wait_ev_stream_ms,
-                    )
-            except Exception:
-                pass
             return state
         finally:
             self.reset_offload_managers()
@@ -232,14 +170,13 @@ class Magi2OffloadTransformerInfer(_Magi2TwoFamilyOffloadMixin, Magi2Transformer
     def infer_with_blocks_offload(self, block_weights, pre_infer_out) -> torch.Tensor:
         if self.config.get("magi2_slot_graph"):
             streams, rope, ids, used = pre_infer_out.streams, pre_infer_out.rope, pre_infer_out.modality_ids, pre_infer_out.used_tokens
-            video_grid = pre_infer_out.video_grid
             chunk = self.config.get("token_chunk_size")
             if chunk and len(streams) > chunk:
                 raise ValueError("magi2_slot_graph requires token_chunk_size >= local token count or disabled chunking")
             # A new sequence can change the modality runs even with identical shapes.
             graphs = self._slot_graphs
-            if graphs is None or graphs.ids is not ids or graphs.used != used or graphs.video_grid != video_grid or graphs.sparse_blocks is not pre_infer_out.sparse_blocks:
-                self._slot_graphs = _SlotGraphs(streams, rope, ids, used, video_grid, pre_infer_out.sparse_blocks)
+            if graphs is None or graphs.ids is not ids or graphs.used != used or graphs.sparse_blocks is not pre_infer_out.sparse_blocks:
+                self._slot_graphs = _SlotGraphs(streams, rope, ids, used, pre_infer_out.sparse_blocks)
             self._slot_graphs.rope.copy_(rope)
         return self._run_two_family_offload(block_weights, pre_infer_out.streams, self._block_args(pre_infer_out))
 
