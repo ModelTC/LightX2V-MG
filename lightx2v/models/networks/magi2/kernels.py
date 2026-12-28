@@ -1876,6 +1876,15 @@ def _magi2_v2_mhc_sinkhorn_post_kernel(
     tl.store(res_ptr + t[:, None] * (N * N) + offs_nn[None, :], tl.reshape(m, (BT, N * N)), mask=tmask[:, None])
 
 
+def _mhc_triton_enabled(streams: torch.Tensor) -> bool:
+    """Whether the fused Triton mHC kernels may run on this device (CUDA always; NPU gated by MAGI2_MHC_TRITON)."""
+    if streams.is_cuda:
+        return True
+    if streams.device.type == "npu":
+        return os.environ.get("MAGI2_MHC_TRITON", "1") != "0"
+    return False
+
+
 def _get_v2_mhc_w_pad(proj_weight: torch.Tensor, num_modality: int) -> tuple[torch.Tensor, torch.Tensor]:
     """Pack FP32 mHC proj weight [M * 24, K] -> (w_hi, w_lo) each [M, K, 32] bf16 (exact FP32-precision split)."""
     total_out, k_dim = proj_weight.shape
@@ -1918,7 +1927,7 @@ def magi2_v2_mhc_pre_norm_fused_op(
     tokens, num_stream, hidden = streams.shape
     k_dim = num_stream * hidden
     block_c = triton.next_power_of_2(hidden)
-    if not streams.is_cuda or num_stream != 4 or k_dim % 128 or streams.dtype != torch.bfloat16 or block_c > 8192:
+    if not _mhc_triton_enabled(streams) or num_stream != 4 or k_dim % 128 or streams.dtype != torch.bfloat16 or block_c > 8192:
         flat = streams.reshape(tokens, k_dim).float()
         rms = flat * torch.rsqrt(flat.pow(2).mean(-1, keepdim=True) + mhc_eps)
         n_cols = proj_weight.shape[0] // mhc_num_modality
@@ -2041,7 +2050,7 @@ def magi2_v2_mhc_sinkhorn_mix_output_op(
 def mix_residual_streams(streams, block_out, h_post, h_res, sinkhorn_iters, eps, *, inplace=False):
     # One program reads all four streams for its own token and channel tile before writing.
     tokens, num_stream, hidden = streams.shape
-    if not streams.is_cuda or num_stream != 4:
+    if not _mhc_triton_enabled(streams) or num_stream != 4:
         post = (2.0 * torch.sigmoid(h_post.float())).to(streams.dtype).float()
         m = torch.softmax(h_res.float().view(tokens, num_stream, num_stream), dim=-1) + eps
         for _ in range(sinkhorn_iters):

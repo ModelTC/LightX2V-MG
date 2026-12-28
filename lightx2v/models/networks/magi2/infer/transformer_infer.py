@@ -563,32 +563,35 @@ class Magi2TransformerInfer(_Magi2BaseTransformerInfer):
         sparse_blocks: torch.Tensor | None = None,
         modality_chunks: tuple[torch.Tensor, ...] | None = None,
     ) -> torch.Tensor:
-        attn_in, h_post, h_res = magi2_v2_mhc_pre_norm_fused_op(
-            streams,
-            block.mhc_attn.proj.tensor,
-            block.mhc_attn.bias.tensor,
-            self.mhc_rms_eps,
-            block.attention.pre_norm.weight,
-            block.attention.pre_norm.eps,
-            modality_ids,
-            block.num_modality,
-            block.attention.num_modality,
-        )
+        with stage_timer("mhc_pre"):
+            attn_in, h_post, h_res = magi2_v2_mhc_pre_norm_fused_op(
+                streams,
+                block.mhc_attn.proj.tensor,
+                block.mhc_attn.bias.tensor,
+                self.mhc_rms_eps,
+                block.attention.pre_norm.weight,
+                block.attention.pre_norm.eps,
+                modality_ids,
+                block.num_modality,
+                block.attention.num_modality,
+            )
         attn_out = self._infer_attention(block.attention, attn_in, rope, modality_ids, used_tokens, video_grid, sparse_blocks)
-        streams = self._mix(streams, attn_out, h_post, h_res)
+        with stage_timer("mhc_mix"):
+            streams = self._mix(streams, attn_out, h_post, h_res)
         del attn_in, attn_out
 
-        mlp_in, h_post, h_res = magi2_v2_mhc_pre_norm_fused_op(
-            streams,
-            block.mhc_mlp.proj.tensor,
-            block.mhc_mlp.bias.tensor,
-            self.mhc_rms_eps,
-            block.mlp.pre_norm.weight,
-            block.mlp.pre_norm.eps,
-            modality_ids,
-            block.num_modality,
-            block.mlp.num_modality,
-        )
+        with stage_timer("mhc_pre"):
+            mlp_in, h_post, h_res = magi2_v2_mhc_pre_norm_fused_op(
+                streams,
+                block.mhc_mlp.proj.tensor,
+                block.mhc_mlp.bias.tensor,
+                self.mhc_rms_eps,
+                block.mlp.pre_norm.weight,
+                block.mlp.pre_norm.eps,
+                modality_ids,
+                block.num_modality,
+                block.mlp.num_modality,
+            )
         project = self._infer_moe_mlp if block.is_moe_layer else self._infer_dense_mlp
         with stage_timer("moe" if block.is_moe_layer else "dense_mlp"):
             if modality_chunks is not None:
@@ -598,7 +601,8 @@ class Magi2TransformerInfer(_Magi2BaseTransformerInfer):
                 mlp_out = mlp_in
             else:
                 mlp_out = project(block.mlp, mlp_in, modality_ids, pre_normed=True)
-        return self._mix(streams, mlp_out, h_post, h_res)
+        with stage_timer("mhc_mix"):
+            return self._mix(streams, mlp_out, h_post, h_res)
 
     @torch.no_grad()
     def infer_without_offload(self, block_weights: Magi2TransformerWeights, pre_infer_out: Magi2PreInferOut) -> torch.Tensor:
