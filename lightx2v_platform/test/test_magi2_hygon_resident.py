@@ -113,3 +113,37 @@ def test_prompt_lru_and_reference_bypass():
     assert [encoder.encode(prompt).item() for prompt in ("a", "b", "a", "c", "a", "b")] == [1, 2, 1, 3, 1, 4]
     assert encoder.encode("a", [{"image_path": "image.png"}]).item() == 5
     assert encoder.encode("a").item() == 1
+
+
+@pytest.mark.parametrize("resident", [False, True])
+def test_warmup_presets_and_resident_shape(resident):
+    pytest.importorskip("triton")
+    pytest.importorskip("av")
+    pytest.importorskip("transformers")
+    from lightx2v.models.runners.magi2.magi2_runner import Magi2Runner
+
+    runner = object.__new__(Magi2Runner)
+    runner.config = {
+        "task": "i2av",
+        "magi2_warmup_request_shape": resident,
+        "request_defaults": {"seconds": 5.0, "resolution": "720p", "aspect_ratio": "9:16", "fps": 25.0, "size": [960, 544]},
+    }
+    runner.world_size = 1
+    runner.create_input_info = lambda values: SimpleNamespace(**values)
+    runner.clear_warmup_state = lambda: None
+    seen = []
+
+    def generate(info, *, override_steps):
+        assert override_steps == 1 and info.image_path.size == tuple(reversed(info.size))
+        seen.append((info.resolution, info.aspect_ratio, info.fps, info.seconds, info.size))
+
+    runner._run_generation = generate
+    runner.run_warmup()
+    if resident:
+        assert seen == [("720p", "9:16", 25.0, 5.0, [960, 544])]
+        runner.config.update(task="t2av", aspect_ratio="16:9")
+        request = runner._prepare_warmup_inputs(0, "t2av")
+        assert request.size == [720, 1280] and request.seconds == 5.0 and request.fps == 25.0
+        assert not hasattr(request, "image_path")
+    else:
+        assert seen == [("540p", "16:9", 12.5, 5.0, [512, 896]), ("720p", "16:9", 25.0, 2.0, [720, 1280])]
