@@ -35,11 +35,20 @@ def unpack_expert(blob, dst):
     half = p.numel() // 3
     buf = staging_buffer(("expert_payload", stream), p.shape, p.dtype, dst.device)
     buf.copy_(p, non_blocking=True)
-    _expand_expert[(half // 1024,)](buf, dst, half, 1024)
+    if dst.device.type == "mlu":
+        from torch_mlu_ops.triton.utils import get_total_core_num
+
+        cores = get_total_core_num()
+        _expand_expert[(cores,)](buf, dst, half, 8192, num_warps=1, num_stages=2)
+    else:
+        _expand_expert[(half // 1024,)](buf, dst, half, 1024)
     if ix.numel():
         ids = staging_buffer(("expert_indices", stream), (dst.numel() // 128,), ix.dtype, dst.device)[: ix.numel()]
         values = staging_buffer(("expert_values", stream), (dst.numel() // 128,), val.dtype, dst.device)[: val.numel()]
         ids.copy_(ix, non_blocking=True)
         values.copy_(val, non_blocking=True)
         grid = triton.cdiv(ix.numel(), 256)
-        _restore_exceptions[(grid,)](ids, values, dst, ix.numel(), 256)
+        if dst.device.type == "mlu":
+            _restore_exceptions[(min(cores, grid),)](ids, values, dst, ix.numel(), 256, num_warps=1, num_stages=1)
+        else:
+            _restore_exceptions[(grid,)](ids, values, dst, ix.numel(), 256)

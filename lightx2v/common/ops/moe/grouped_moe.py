@@ -18,13 +18,17 @@ def _combine(X, positions, weights, Y, stride: tl.constexpr, D: tl.constexpr, TO
     tl.store(Y + i * stride + j, out)
 
 
-def run_grouped_moe(x, ids, probs, gate_up, down, chunk_size, *, experts):
+def run_grouped_moe(x, ids, probs, gate_up, down, chunk_size, *, experts, fused_combine=False):
     n, heads, dim = x.shape
     step = chunk_size or max(n, 1)
     out = torch.empty_like(x)
     for i, (gu, dw) in enumerate(zip(gate_up.chunk(heads), down.chunk(heads))):
         for start in range(0, n, step):
             rows = slice(start, start + step)
+            if fused_combine:
+                # The backend combines rows using its own routing map in top-k order.
+                out[rows, i] = experts(x[rows, i], ids[i, rows], probs[i, rows], gu, dw)
+                continue
             # The reference accumulates each token's experts in ascending order.
             ordered, slots = ids[i, rows].int().sort(dim=-1)
             weights = probs[i, rows].gather(-1, slots)
@@ -40,6 +44,8 @@ def get_grouped_moe():
 
     if PLATFORM == "metax_cuda":
         from lightx2v_platform.ops.moe.metax_cuda.grouped_moe import grouped_moe
-
-        return grouped_moe
-    raise ValueError(f"Grouped multi-head MoE is unavailable on {PLATFORM}")
+    elif PLATFORM == "cambricon_mlu":
+        from lightx2v_platform.ops.moe.cambricon_mlu.grouped_moe import grouped_moe
+    else:
+        raise ValueError(f"Grouped multi-head MoE is unavailable on {PLATFORM}")
+    return grouped_moe

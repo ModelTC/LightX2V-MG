@@ -40,7 +40,7 @@ def get_transposed_weight_copy():
 
 
 def get_expert_unpacker(device):
-    if global_var.PLATFORM == "metax_cuda" and device.type == "cuda":
+    if (global_var.PLATFORM, device.type) in (("metax_cuda", "cuda"), ("cambricon_mlu", "mlu")):
         from .packed_expert import unpack_expert
 
         return unpack_expert
