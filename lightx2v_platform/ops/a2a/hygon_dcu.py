@@ -14,12 +14,13 @@ class HygonMagi2Exchange:
     """
 
     def __init__(self, group: dist.ProcessGroup, mode: str):
-        if mode not in ("split", "packed", "hybrid"):
+        if mode not in ("split", "packed", "hybrid", "kv"):
             raise ValueError(f"Unknown MAGI-2 hierarchical exchange mode: {mode!r}")
         if dist.get_world_size() != 16 or dist.get_process_group_ranks(group) != list(range(16)):
             raise ValueError("MAGI-2 hierarchical exchange requires a full 2 x 8 SP/EP group in global rank order")
         self.mode = mode
         rank = dist.get_rank()
+        self.host = rank // 8
         for lane in range(8):
             peer = dist.new_group([lane, lane + 8])
             if rank % 8 == lane:
@@ -36,6 +37,13 @@ class HygonMagi2Exchange:
         if not torch.equal(self.start(ids + rank * 16)(), ids * 16 + rank):
             raise RuntimeError("MAGI-2 hierarchical All-to-All failed its rank-order check")
 
+    def gather_kv(self, k: torch.Tensor, v: torch.Tensor):
+        """Gather one lane's K/V in global token order, including any host-1 padding."""
+        local = torch.stack((k, v), dim=1)
+        full = local.new_empty((2 * local.size(0), *local.shape[1:]))
+        dist.all_gather_into_tensor(full, local, group=self.peer)
+        return full[:, 0].contiguous(), full[:, 1].contiguous()
+
     def start(self, send: torch.Tensor, *, target: torch.Tensor | None = None):
         """Start inter-host transfer. Finish in launch order, optionally to a strided EP slice."""
         if send.ndim == 0 or send.size(0) != 16 or not send.numel():
@@ -48,7 +56,7 @@ class HygonMagi2Exchange:
         src = send.contiguous().view(2, 8, -1)
         tmp = torch.empty_like(src)
         work = dist.all_to_all_single(tmp, src, group=self.peer, async_op=True)
-        packed = self.mode == "packed" or (self.mode == "hybrid" and send.nbytes < 16 * 2**20)
+        packed = self.mode == "packed" or (self.mode in ("hybrid", "kv") and send.nbytes < 16 * 2**20)
         shape = send.shape
 
         def wait():

@@ -12,6 +12,7 @@ from loguru import logger
 _MAX_ROWS = 8192
 _MAX_EXPERTS = 16
 _FUSED_ACT_STATUS: dict[tuple[torch.device, int], bool] = {}
+_FUSED_COMBINE_STATUS: dict[torch.device, bool] = {}
 
 
 def _checked_swiglu(x, reference, fused):
@@ -88,6 +89,25 @@ def _weights(weight: torch.Tensor, group: list[int]) -> torch.Tensor:
     return torch.cat([weight.narrow(0, i, 1) for i in group])
 
 
+def _packed_layout(sorted_ids, counts):
+    batches, shifts, length = _plan(counts)
+    positions = sorted_ids.new_tensor(shifts).index_select(0, sorted_ids)
+    positions.add_(torch.arange(sorted_ids.numel(), device=sorted_ids.device))
+    return batches, positions, length
+
+
+def _run_batches(packed, batches, w13, w2, activation, fused_activation):
+    use_fused = fused_activation is not None and packed.is_cuda and packed.dtype == torch.bfloat16 and os.getenv("MAGI2_FUSED_ACT") == "1"
+    for offset, height, group in batches:
+        rows = packed.narrow(0, offset, height * len(group)).view(len(group), height, -1)
+        gate_up = torch.bmm(rows, _weights(w13, group).transpose(1, 2))
+        hidden = _checked_swiglu(gate_up, activation, fused_activation) if use_fused else activation(gate_up)
+        del gate_up
+        # Reuse the input buffer once the first GEMM finishes on this stream.
+        torch.bmm(hidden, _weights(w2, group).transpose(1, 2), out=rows)
+        del hidden
+
+
 @torch.no_grad()
 def batched_experts(
     gathered: torch.Tensor,
@@ -99,18 +119,55 @@ def batched_experts(
     fused_activation: Callable[[torch.Tensor], torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """Apply one local head's interleaved gate/up and down projections in route order."""
-    use_fused = fused_activation is not None and gathered.is_cuda and gathered.dtype == torch.bfloat16 and os.getenv("MAGI2_FUSED_ACT") == "1"
-    batches, shifts, length = _plan(counts)
-    positions = sorted_ids.new_tensor(shifts).index_select(0, sorted_ids)
-    positions.add_(torch.arange(sorted_ids.numel(), device=sorted_ids.device))
+    batches, positions, length = _packed_layout(sorted_ids, counts)
     packed = gathered.new_zeros(length, gathered.shape[-1])
     packed.index_copy_(0, positions, gathered)
-    for offset, height, group in batches:
-        rows = packed.narrow(0, offset, height * len(group)).view(len(group), height, -1)
-        gate_up = torch.bmm(rows, _weights(w13, group).transpose(1, 2))
-        hidden = _checked_swiglu(gate_up, activation, fused_activation) if use_fused else activation(gate_up)
-        del gate_up
-        # Reuse the input buffer once the first GEMM finishes on this stream.
-        torch.bmm(hidden, _weights(w2, group).transpose(1, 2), out=rows)
-        del hidden
+    _run_batches(packed, batches, w13, w2, activation, fused_activation)
     return packed.index_select(0, positions)
+
+
+@torch.no_grad()
+def try_packed_experts(x, ids, weights, w13, w2, activation, fused_activation, combine_kernel):
+    """Run one EP16 head directly in packed order. Return None to use the original path."""
+    if x.dtype != torch.bfloat16 or not x.numel() or x.shape[1] != 512 or ids.shape[1] != 8 or weights.dtype != torch.float32:
+        return None
+    verified = _FUSED_COMBINE_STATUS.get(x.device)
+    if verified is False:
+        return None
+
+    sorted_ids, order = torch.sort(ids.flatten(), stable=True)
+    edges = torch.arange(w13.shape[0] + 1, device=x.device, dtype=ids.dtype)
+    counts = torch.searchsorted(sorted_ids, edges).diff().tolist()
+    batches, positions, length = _packed_layout(sorted_ids, counts)
+    # Scatter just the row indices. Padding reads token zero and is never reduced.
+    tokens = order.new_zeros(length)
+    tokens.scatter_(0, positions, order // ids.shape[1])
+    packed = x.index_select(0, tokens)
+    _run_batches(packed, batches, w13, w2, activation, fused_activation)
+
+    # Invert the packed layout and accumulate in expert ID order, not top-k score order.
+    inverse = torch.empty_like(order)
+    inverse.scatter_(0, order, positions)
+    expert_order = ids.argsort(dim=1)
+    rows = inverse.view_as(ids).gather(1, expert_order)
+    scales = weights.gather(1, expert_order)
+    out = x.new_empty(x.shape, dtype=torch.float32)
+    try:
+        combine_kernel[(len(x),)](packed, rows, scales, out, D=x.shape[1], TOP_K=ids.shape[1], enable_fp_fusion=False)
+        if verified is None:
+            # The reference rounds FP32 multiply and add separately, then casts once.
+            stride = (len(x) + 127) // 128
+            ref = torch.zeros_like(out[::stride])
+            for i in range(ids.shape[1]):
+                ref.add_(packed.index_select(0, rows[::stride, i]).float() * scales[::stride, i, None])
+            if not torch.equal(out[::stride], ref):
+                raise ValueError("packed reduction differs from ordered FP32 multiply and add")
+            _FUSED_COMBINE_STATUS[x.device] = True
+            logger.info("MAGI-2 using verified packed expert reduction on {}", x.device)
+    except torch.OutOfMemoryError:
+        raise
+    except Exception as exc:
+        _FUSED_COMBINE_STATUS[x.device] = False
+        logger.warning("MAGI-2 falling back to index_add on {}: {}", x.device, exc)
+        return None
+    return out.bfloat16()

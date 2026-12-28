@@ -191,8 +191,8 @@ def load_config(deployment_config: dict) -> dict:
     # BW1000 SP16 shares each KV head between two consecutive ranks.
     hygon_sp16 = config["attn_type"] == "flash_attn_hygon_dcu" and seq_p_size == 16 and arch.num_query_groups == 8
     exchange = parallel.get("hygon_all_to_all", "flat")
-    if exchange not in ("flat", "split", "packed", "hybrid"):
-        raise ValueError("parallel.hygon_all_to_all must be flat, split, packed or hybrid")
+    if exchange not in ("flat", "split", "packed", "hybrid", "kv"):
+        raise ValueError("parallel.hygon_all_to_all must be flat, split, packed, hybrid or kv")
     if exchange != "flat":
         if not hygon_sp16 or parallel["ep_size"] != 16:
             raise ValueError("MAGI-2 hierarchical exchange requires flash_attn_hygon_dcu and SP=EP=16")

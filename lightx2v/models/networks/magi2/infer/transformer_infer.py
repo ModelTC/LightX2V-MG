@@ -106,6 +106,10 @@ class _Magi2BaseTransformerInfer(BaseTransformerInfer):
         local_q = self.num_heads // self.sp_size
         self._sink_start = self.sp_rank * local_q
         self._sink_end = self._sink_start + local_q
+        if exchange_mode != "flat":
+            # The communication op owns head placement. A host-local SP8
+            # lane needs different sinks from the same rank in global SP16.
+            self._sink_start, self._sink_end = 0, self.num_heads
 
         self.infer_func = self.infer_without_offload
         self.init_compile(config)

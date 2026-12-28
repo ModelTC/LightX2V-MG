@@ -2,7 +2,7 @@
 """MAGI-2 interleaved expert activation checks. The final test runs on a DTK device."""
 
 import os
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 import torch
@@ -13,6 +13,7 @@ from lightx2v_platform.ops.moe.hygon_dcu import magi2
 @pytest.fixture(autouse=True)
 def reset_cache(monkeypatch):
     monkeypatch.setattr(magi2, "_FUSED_ACT_STATUS", {})
+    monkeypatch.setattr(magi2, "_FUSED_COMBINE_STATUS", {})
 
 
 def _reference(x):
@@ -65,6 +66,41 @@ def test_cpu_skips_fused_callback(monkeypatch):
     fused.assert_not_called()
 
 
+@pytest.mark.parametrize("failure", [None, "compile", "wrong_result"])
+def test_packed_experts_in_expert_order(failure):
+    rng = torch.Generator().manual_seed(42)
+    n, experts, dim = 171, 10, 512
+    x = torch.randn(n, dim, generator=rng).bfloat16()
+    weights, ids = torch.randn(n, experts, generator=rng).topk(8)
+    w13 = torch.randn(experts, 32, dim, generator=rng).bfloat16()
+    w2 = torch.randn(experts, dim, 16, generator=rng).bfloat16()
+    expected = torch.zeros_like(x, dtype=torch.float32)
+    for e in range(experts):
+        token, slot = torch.where(ids == e)
+        hidden = _reference(x[token] @ w13[e].T)
+        expected[token] += (hidden @ w2[e].T).float() * weights[token, slot, None]
+
+    def combine(packed, rows, scales, out, *, D, TOP_K, enable_fp_fusion):
+        if failure == "compile":
+            raise RuntimeError("compilation failed")
+        out.zero_()
+        for k in range(TOP_K):
+            out.add_(packed[rows[:, k]].float() * scales[:, k, None])
+        if failure == "wrong_result":
+            out.fill_(float("nan"))
+
+    kernel = MagicMock()
+    kernel.__getitem__.return_value.side_effect = combine
+    for _ in range(2):
+        result = magi2.try_packed_experts(x, ids, weights, w13, w2, _reference, None, kernel)
+        if failure:
+            assert result is None
+        else:
+            torch.testing.assert_close(result, expected.bfloat16(), rtol=0, atol=0)
+    assert kernel.__getitem__.call_count == (1 if failure else 2)
+    assert kernel.__getitem__.return_value.call_args.kwargs == {"D": dim, "TOP_K": 8, "enable_fp_fusion": False}
+
+
 @pytest.mark.skipif(os.getenv("PLATFORM") != "hygon_dcu" or not torch.cuda.is_available(), reason="requires a Hygon DCU")
 def test_dtk_expert_path_uses_triton(monkeypatch):
     pytest.importorskip("triton")
@@ -72,7 +108,7 @@ def test_dtk_expert_path_uses_triton(monkeypatch):
 
     device = torch.device("cuda", torch.cuda.current_device())
     rng = torch.Generator(device=device).manual_seed(42)
-    experts, dim, width = 3, 512, 2048
+    experts, dim, width = 10, 512, 2048
 
     def rand(*shape):
         return torch.randn(*shape, device=device, generator=rng, dtype=torch.bfloat16)
@@ -84,8 +120,9 @@ def test_dtk_expert_path_uses_triton(monkeypatch):
     w2 = rand(experts, dim, width) * 0.025
 
     def run():
-        return kernels._mh_moe_torch_fallback(x, gate, bias, w13, w2, 2, 5.16, True, "sigmoid", 1, experts, reference_precision=True).float()
+        return kernels._mh_moe_torch_fallback(x, gate, bias, w13, w2, 8, 5.16, True, "sigmoid", 1, experts, reference_precision=True).float()
 
+    monkeypatch.delenv("MAGI2_FUSED_COMBINE", raising=False)
     monkeypatch.setenv("MAGI2_FUSED_ACT", "0")
     ref = run()
     assert not magi2._FUSED_ACT_STATUS
@@ -93,3 +130,8 @@ def test_dtk_expert_path_uses_triton(monkeypatch):
     result = run()
     assert magi2._FUSED_ACT_STATUS[(device, 2 * width)]
     assert (result - ref).norm() < 1e-3 * ref.norm()
+    assert not magi2._FUSED_COMBINE_STATUS
+    monkeypatch.setenv("MAGI2_FUSED_COMBINE", "1")
+    packed = run()
+    assert magi2._FUSED_COMBINE_STATUS[device]
+    assert (packed - result).norm() < 1e-3 * result.norm()

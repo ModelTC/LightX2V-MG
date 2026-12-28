@@ -94,6 +94,7 @@ def generate(runner, root, job):
     started_at = time.time()
     info = runner.prepare_request(dict(task="t2av", prompt=prompt, seed=seed, return_result_tensor=True))
     result = runner.run_request(info)
+    save_start = time.perf_counter()
     runner.broadcast_rank0_object(lambda: save_clip(result, info, root / f"{name}.mp4", runner.config["video_codec_options"]), label="save clip")
     torch.cuda.synchronize()
     elapsed = time.perf_counter() - start
@@ -101,6 +102,9 @@ def generate(runner, root, job):
     dist.all_gather_object(stats, dict(dit_s=runner.last_dit_seconds, elapsed_s=elapsed, allocated_bytes=torch.cuda.max_memory_allocated(), reserved_bytes=torch.cuda.max_memory_reserved()))
     if runner.is_main_process:
         record = dict(name=name, seed=seed, started_at=started_at, elapsed_s=max(r["elapsed_s"] for r in stats), dit_s=max(r["dit_s"] for r in stats), ranks=stats)
+        stages = dict(runner.last_stage_seconds, save_and_sync=elapsed - (save_start - start))
+        stages["request_overhead"] = elapsed - sum(stages.values())
+        record["rank0_stage_s"] = stages
         write_json(root / f"{name}.json", record)
         logger.info(f"Finished {name} in {record['elapsed_s']:.3f}s, DiT {record['dit_s']:.3f}s")
 

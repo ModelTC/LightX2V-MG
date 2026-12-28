@@ -255,6 +255,10 @@ class Magi2Runner(Magi2BaseRunner):
         groups = parse_groups(input_info.reference_groups)
         image_input = getattr(input_info, "image_path", "")
 
+        measure_dit = self.config.get("magi2_measure_dit", False)
+        if measure_dit:
+            encode_start = time.perf_counter()
+
         # 1-2. Encode prompt + multimodal references on rank 0 -> broadcast.
         with ProfilingContext4DebugL2("Run Encoders"):
             with ProfilingContext4DebugL1(
@@ -264,6 +268,8 @@ class Magi2Runner(Magi2BaseRunner):
                 metrics_labels=["Magi2Runner"],
             ):
                 text_embeds = self.text_encoder.encode(prompt, groups)
+                if measure_dit:
+                    text_end = time.perf_counter()
                 if sparse_lengths is not None:
                     sparse_lengths["text"] = text_embeds.shape[0]
                     _check_sparse_length(**sparse_lengths)
@@ -318,7 +324,6 @@ class Magi2Runner(Magi2BaseRunner):
         )
 
         # 3. Euler denoising loop (no CFG, dual video/audio shifts, clean first-frame hold).
-        measure_dit = self.config.get("magi2_measure_dit", False)
         if measure_dit:
             torch.get_device_module(self.device).synchronize()
             dit_start = time.perf_counter()
@@ -354,7 +359,8 @@ class Magi2Runner(Magi2BaseRunner):
                         self.scheduler.step(step_idx, pred_v, pred_a)
         if measure_dit:
             torch.get_device_module(self.device).synchronize()
-            self.last_dit_seconds = time.perf_counter() - dit_start
+            dit_end = time.perf_counter()
+            self.last_dit_seconds = dit_end - dit_start
         del seq
         clear_magi2_runtime_caches()
 
@@ -387,11 +393,22 @@ class Magi2Runner(Magi2BaseRunner):
                                 # The decoder reuses its pinned output buffer on the next request.
                                 frames_thwc = frames_thwc.clone()
 
+            if measure_dit:
+                video_end = time.perf_counter()
             audio_waveform = None
             with ProfilingContext4DebugL1("Run Audio VAE Decoder"):
                 if self.is_main_process and self.scheduler.audio_latents is not None and self.scheduler.audio_latents.numel() > 0:
                     audio_waveform = self._get_audio_vae().decode(self.scheduler.audio_latents)
 
+        if measure_dit and self.is_main_process:
+            # The resident decoders return CPU tensors. Reuse the DiT fences for wall times.
+            self.last_stage_seconds = dict(
+                text_encoder=text_end - encode_start,
+                conditions_and_setup=dit_start - text_end,
+                dit=self.last_dit_seconds,
+                video_decode=video_end - dit_end,
+                audio_decode=time.perf_counter() - video_end,
+            )
         return frames_thwc, audio_waveform, fps
 
     def _resolve_warmup_shapes(self) -> list[tuple[float, str, tuple[int, ...]]]:

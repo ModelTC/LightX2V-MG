@@ -21,7 +21,42 @@ def test_matching_presets():
         assert config["magi2_reference_precision"] and config["warmup"] and config["magi2_warmup_request_shape"]
         assert config["parallel"]["seq_p_size"] == config["parallel"]["ep_size"] == cards
         assert not config.get("taylor_skip_steps")
+        assert config["magi2_measure_dit"] and config["magi2_hygon_pin_experts"]
+        assert config.get("magi2_hygon_pin_dense", False) == (cards == 16)
+        if cards == 16:
+            assert config["parallel"]["hygon_all_to_all"] == "kv"
+            assert config["parallel"]["overlap_ep"] and config["parallel"]["ep_chunk_size"] == 3700
     assert len({prompt for _, _, prompt in service.SAMPLES}) == 3
+
+
+def test_rank_zero_stage_times(monkeypatch, tmp_path):
+    ticks = iter([10.0, 33.0, 34.0])
+    monkeypatch.setattr(service, "time", SimpleNamespace(perf_counter=lambda: next(ticks), time=lambda: 1000.0))
+    monkeypatch.setattr(service.torch.cuda, "synchronize", lambda: None)
+    monkeypatch.setattr(service.torch.cuda, "reset_peak_memory_stats", lambda: None)
+    monkeypatch.setattr(service.torch.cuda, "max_memory_allocated", lambda: 10)
+    monkeypatch.setattr(service.torch.cuda, "max_memory_reserved", lambda: 20)
+    monkeypatch.setattr(service.dist, "barrier", lambda: None)
+    monkeypatch.setattr(service.dist, "get_world_size", lambda: 2)
+
+    def collect(ranks, local):
+        ranks[:] = [local, dict(local, elapsed_s=24.2, dit_s=20.1)]
+
+    monkeypatch.setattr(service.dist, "all_gather_object", collect)
+    runner = SimpleNamespace(
+        is_main_process=True,
+        prepare_request=lambda job: job,
+        run_request=lambda info: None,
+        broadcast_rank0_object=lambda fn, label: None,
+        last_dit_seconds=20.0,
+        last_stage_seconds=dict(text_encoder=1.0, conditions_and_setup=0.25, dit=20.0, video_decode=1.0, audio_decode=0.25),
+    )
+    service.generate(runner, tmp_path, ("toy", 43, "car"))
+    record = json.loads((tmp_path / "toy.json").read_text())
+    assert record["elapsed_s"] == 24.2 and record["dit_s"] == 20.1
+    stages = record["rank0_stage_s"]
+    assert stages == dict(runner.last_stage_seconds, save_and_sync=1.0, request_overhead=0.5)
+    assert sum(stages.values()) == record["ranks"][0]["elapsed_s"]
 
 
 def test_rank_zero_queue(tmp_path):

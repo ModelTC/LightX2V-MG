@@ -569,6 +569,7 @@ def stream_magi2_units(
     pin_cpu: bool = True,
     pin_expert_down_blocks: int = 0,
     materialize_expert: Callable[[torch.Tensor], torch.Tensor] | None = None,
+    materialize_dense: Callable[[dict[str, torch.Tensor]], dict[str, torch.Tensor]] | None = None,
     max_workers: int = 8,
 ) -> Iterator[tuple[str, dict[str, torch.Tensor] | _UnpinnedCPUWeightMap]]:
     """Stream checkpoint unit-by-unit (pre_adapter, blocks.0..N-1, post_adapter) for WeightModule.load()."""
@@ -680,6 +681,10 @@ def stream_magi2_units(
             del raw
 
             if unit_device.type == "cpu" and not pin_cpu:
+                if materialize_dense is not None and block_idx is not None:
+                    # Pack final dtypes before modality splitting and operator transposes create views.
+                    # Never copy W13/W2 a second time, including after an expert registration fallback.
+                    unit_dict.update(materialize_dense({k: v for k, v in unit_dict.items() if ".moe_mlp.experts." not in k}))
                 yield uname, _UnpinnedCPUWeightMap(unit_dict)
             else:
                 yield uname, unit_dict

@@ -17,6 +17,7 @@ case "${NNODES:-1}" in
         : "${MASTER_ADDR:?Set MASTER_ADDR to the address of rank 0}"
         : "${NODE_RANK:?Set NODE_RANK to 0 or 1}"
         launch=(--nnodes=2 --node-rank="$NODE_RANK" --master-addr="$MASTER_ADDR" --master-port="${MASTER_PORT:-29500}")
+        export MAGI2_FUSED_COMBINE=${MAGI2_FUSED_COMBINE:-1}
         cards=16 ;;
     *) echo "Use one or two 8-card nodes" >&2; exit 2 ;;
 esac

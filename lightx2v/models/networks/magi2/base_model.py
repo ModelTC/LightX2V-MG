@@ -150,6 +150,8 @@ class Magi2BaseModel(BaseTransformerModel):
 
     def _init_expert_cache(self) -> None:
         if not self.config.get("magi2_hygon_pin_experts", False):
+            if self.config.get("magi2_hygon_pin_dense", False):
+                raise ValueError("magi2_hygon_pin_dense requires magi2_hygon_pin_experts=true")
             return
         if PLATFORM != "hygon_dcu" or self._loader_mode != "official" or self.dit_quantized or self.param_dtype != torch.bfloat16:
             raise ValueError("magi2_hygon_pin_experts requires official BF16 MAGI-2 on Hygon DCU")
@@ -358,6 +360,7 @@ class Magi2BaseModel(BaseTransformerModel):
             pin_cpu=self.pin_cpu_weights,
             pin_expert_down_blocks=self.config.get("pin_expert_down_blocks", 0),
             materialize_expert=self._expert_cache.materialize if self._expert_cache is not None else None,
+            materialize_dense=self._expert_cache.materialize_dense if self.config.get("magi2_hygon_pin_dense", False) else None,
             max_workers=int(self.config.get("load_workers", 8)),
         ):
             if uname == "pre_adapter":
@@ -395,7 +398,9 @@ class Magi2BaseModel(BaseTransformerModel):
             del unit_dict
 
         if self._expert_cache is not None:
-            logger.info(f"[magi2] EP rank {self.shard.ep_rank}: HIP registered {self._expert_cache.registered_bytes / 2**30:.2f} GiB of streamed experts")
+            dense_bytes = self._expert_cache.dense_bytes
+            expert_bytes = self._expert_cache.registered_bytes - dense_bytes
+            logger.info(f"[magi2] EP rank {self.shard.ep_rank}: HIP registered {expert_bytes / 2**30:.2f} GiB of streamed experts and {dense_bytes / 2**30:.2f} GiB of dense blocks")
 
         if self.cpu_offload_block_contiguous:
             if mm_offload_set and "mm" not in family_layouts:

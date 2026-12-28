@@ -21,7 +21,15 @@ def _run_gloo(rank, url):
         send = tokens.transpose(0, 1)
         reference = torch.empty_like(send.contiguous())
         dist.all_to_all_single(reference, send.contiguous())
-        for mode in ("split", "packed", "hybrid"):
+        k, v = exchange.gather_kv(tokens[:, rank], tokens[:, (rank + 1) % 16])
+        for offset, joined in enumerate((k, v)):
+            assert joined.is_contiguous()
+            for host, half in enumerate(joined.chunk(2)):
+                source = rank % 8 + host * 8
+                expected = torch.arange(7 * 16 * 128, dtype=torch.int32).add_(source * 1337).short().reshape_as(tokens)
+                assert torch.equal(half.view(torch.int16), expected[:, (source + offset) % 16])
+
+        for mode in ("split", "packed", "hybrid", "kv"):
             exchange.mode = mode
             result = exchange.start(send.contiguous())()
             assert torch.equal(result.view(torch.int16), reference.view(torch.int16))
@@ -60,6 +68,9 @@ def test_sp16_topology(monkeypatch, tmp_path):
         return config.load_config({"model_path": str(tmp_path), "attn_type": attention, "parallel": parallel})["parallel"]
 
     assert load()["ep_size"] == 16
+    assert load(hygon_all_to_all="kv")["ep_size"] == 16
+    with pytest.raises(ValueError, match="SP=EP=16"):
+        load(seq_p_size=8, hygon_all_to_all="kv")
     assert load(seq_p_size=8, hygon_all_to_all="flat")["ep_size"] == 8
     with pytest.raises(ValueError, match="num_query_groups"):
         load("flash_attn3", hygon_all_to_all="flat")
@@ -103,3 +114,51 @@ def test_triton_packs_sp16_like_sp8():
     for lane in range(2):
         torch.testing.assert_close(packed16[lane::2, :, :4], packed8[:, :, lane * 4 : lane * 4 + 4], rtol=0, atol=0)
         torch.testing.assert_close(packed16[lane::2, :, 4:], packed8[:, :, 8:], rtol=0, atol=0)
+
+
+class _ReferenceAttention:
+    @staticmethod
+    def apply_with_lse(q, k, v, scale):
+        # Accumulate in FP64 so CPU GEMM tiling for differently sized Q
+        # partitions does not affect rounding to the DTK output dtypes.
+        repeat = q.size(1) // k.size(1)
+        scores = torch.einsum("qhd,khd->hqk", q.double(), k.repeat_interleave(repeat, 1).double()) * scale
+        out = torch.einsum("hqk,khd->qhd", scores.softmax(-1), v.repeat_interleave(repeat, 1).double())
+        return out.to(q.dtype).flatten(1), scores.logsumexp(-1).float().T
+
+
+def _run_attention(rank, url):
+    from lightx2v.models.networks.magi2 import kernels
+    from lightx2v_platform.registry_factory import PLATFORM_ATTN_WEIGHT_REGISTER
+
+    torch.set_num_threads(1)
+    dist.init_process_group("gloo", init_method=url, world_size=16, rank=rank, timeout=timedelta(seconds=45))
+    try:
+        backend = "flash_attn_hygon_dcu"
+        PLATFORM_ATTN_WEIGHT_REGISTER[backend] = _ReferenceAttention
+        key = kernels.register_process_group(dist.group.WORLD, "kv")
+        rows, heads, kv_heads, dim = 3, 64, 8, 8
+        length = rows * 16
+        rng = torch.Generator().manual_seed(42)
+        qkv = torch.randn(length, (heads + 2 * kv_heads) * dim, generator=rng).bfloat16()
+        gate = torch.randn(length, heads, generator=rng).bfloat16()
+        qn, kn = torch.randn(2, 3, dim, generator=rng).bfloat16()
+        rope = torch.randn(length, 6, generator=rng)
+        ids = torch.arange(length) % 3
+        sinks = torch.randn(heads, generator=rng)
+        shard = slice(rank * rows, (rank + 1) * rows)
+        for valid in (length, length - 1, length - 11, length // 2, 1):
+            args = sinks, valid, 3, heads, kv_heads, dim, 1e-6, dim**-0.5
+            expected = kernels.magi2_sink_attn_qkv_op(qkv, gate, qn, kn, rope, ids, *args, 0, backend)
+            for mode in ("hybrid", "kv"):
+                kernels._PG_EXCHANGES[key].mode = mode
+                got = kernels.magi2_sink_attn_qkv_op(qkv[shard], gate[shard], qn, kn, rope[shard], ids[shard], *args, key, backend)
+                torch.testing.assert_close(got, expected[shard], rtol=0, atol=0)
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(not dist.is_gloo_available() or sys.platform == "win32", reason="requires Gloo and POSIX processes")
+def test_kv_attention_padding_and_sinks(tmp_path):
+    pytest.importorskip("triton")
+    torch.multiprocessing.start_processes(_run_attention, args=((tmp_path / "store").as_uri(),), nprocs=16, start_method="fork")

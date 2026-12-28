@@ -86,7 +86,13 @@ touch STOP
 
 The benchmark exits after the shoreline, toy car and train samples. Distinct prompts avoid hits in the eight-entry text-only cache. Each JSON reports the slowest rank's 16-step denoising and end-to-end times including encoding and MP4 output, plus peak PyTorch allocated and reserved bytes per rank. Loading and warmup are excluded.
 
-The 8-DCU preset uses SP8/EP8 with 10 resident blocks. The 16-DCU preset uses SP16/EP16 with 14 resident blocks. The latter selects hierarchical transfers by message size with `parallel.hygon_all_to_all=hybrid`. Set it to `flat` for standard global exchanges. The tested hosts had 1 TiB of RAM each with page locking enabled. Check the `HIP registered` log lines. If memory is tight or registration fails, remaining experts use pageable memory. Set `MAGI2_FUSED_ACT=0` to disable fused expert activation.
+The 8-DCU preset uses SP8/EP8 with 10 resident blocks. The 16-DCU preset uses SP16/EP16 with 14 resident blocks. Both set `cpu_offload=true` and `offload_granularity=block`. The input and output adapters and blocks 0, 1, 38 and 39 stay resident. Other resident blocks are spaced across the MoE layers. Each process prefetches streamed blocks into two reusable device slots. The text encoder and VAEs also use CPU offload.
+
+Each test host had 1 TiB of RAM. Both presets disable generic `pin_cpu_weights` and use `magi2_hygon_pin_experts` to register streamed expert matrices with HIP. With 8 DCUs, each process holds 31.96 GiB of resident DiT weights and 110.60 GiB of host weights, including 90 GiB of registered experts. With 16 DCUs these figures are 31.70 and 56.84 GiB. The latter preset also enables `magi2_hygon_pin_dense` to register 17.84 GiB of streamed weights by block alongside 39 GiB of experts per process. Check the `HIP registered` log for each rank. If the host budget or registration fails, the remaining weights use pageable memory. Resident weight figures exclude staging slots, activations and decoders.
+
+Place ranks 0–7 on one host and 8–15 on the other. With `parallel.hygon_all_to_all=kv`, query heads and attention outputs stay within each host. Matching lanes gather K/V across hosts, so each query still attends to the full valid sequence. EP uses hierarchical exchanges. At about 7,216 tokens per rank, `parallel.ep_chunk_size=3700` splits EP into two chunks to overlap transfers with computation. The two-node launcher enables `MAGI2_FUSED_COMBINE=1` to gather inputs directly into the expert workspace and accumulate in FP32 in ascending expert order before casting to BF16. It checks sample rows on first use and falls back on failure. Chunking and reduction order can change rounding.
+
+To run the earlier two-node path, set `parallel.hygon_all_to_all=hybrid`, remove `parallel.ep_chunk_size`, disable `magi2_hygon_pin_dense` and set `MAGI2_FUSED_COMBINE=0` on both hosts. Set `MAGI2_FUSED_ACT=0` separately to disable fused expert activation. The output JSON field `rank0_stage_s` breaks down wall time for text encoding, condition setup, denoising, video and audio decoding, saving and request overhead. The stages sum to rank zero's elapsed time. Top-level `elapsed_s` and `dit_s` use the maximum across ranks for each metric.
 
 #### Resident measurements
 
@@ -95,9 +101,14 @@ MAGI-2-Dev at 1280×720, 25 fps, 5 seconds and 16 steps. We submitted the three 
 | Setup | First | Second | Third | Steady end-to-end | Steady denoising | Peak allocated / reserved per DCU | Sampled peak per DCU |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | 8 DCUs | 590.2 s | 458.8 s | 448.6 s | 453.7 s | 441.5 s | 52.75 / 60.12 GiB | 63.39 GiB |
-| 16 DCUs | 370.0 s | 367.4 s | 366.8 s | 367.1 s | 357.3 s | 49.49 / 60.45 GiB | 61.68 GiB |
+| 16 DCUs, earlier path | 370.0 s | 367.4 s | 366.8 s | 367.1 s | 357.3 s | 49.49 / 60.45 GiB | 61.68 GiB |
+| 16 DCUs, optimized | 219.2 s | 214.1 s | 213.6 s | 213.8 s | 199.3 s | 49.49 / 60.64 GiB | 63.33 GiB |
 
-Memory figures are the maximum over all devices during requests 2 and 3. PyTorch records allocations and reservations. We sampled total device usage with `hy-smi` about every 0.7 s. Additional 50 ms sampling caught a brief 63.07 GiB peak during decode on the third 16-DCU request. Budget close to 64 GiB per DCU for either preset. Two nodes reduced latency by 19.1% and used 61.8% more device-minutes per clip in this small sample. Network and host memory affect the results.
+Memory figures are the maximum over all devices during requests 2 and 3. PyTorch records allocations and reservations. We sampled total device usage with `hy-smi` about every 0.7 s. Supplemental 50 ms sampling caught 63.07 GiB during the third request on the earlier 16-DCU path and 63.33 GiB during the second on the optimized path. Budget close to 64 GiB per DCU. The optimized two-node path reduced average latency by 153.2 s (41.7%) relative to the earlier two-node path. The 8-DCU configuration was unchanged, so the comparison against 8 DCUs includes both scaling and implementation changes. Each steady sample has just two requests. Network and host memory affect the results.
+
+For the optimized toy car request, rank zero took 7.82 s for text encoding and distribution, about 0.05 s for setup, 198.95 s for 16 denoising steps, 1.73 s for video decoding, 0.28 s for audio decoding and 5.27 s for saving and synchronization.
+
+A separate HIP event run on the same toy car input sampled 4 earlier and 2 optimized steps across all 16 ranks. Median inter-host exchange and waiting time dropped from 6.71 to 2.02 s per step, including delays from late peers. Port counters showed 82.03 to 43.87 GB sent per host per step. Earlier expert copies took 0.93 s per step, with only 0.04 s outside block execution. Registering the remaining weights brought compute-stream prefetch and slot waits from 4.61 s to under 1 ms. These profiling runs are excluded from the benchmark table.
 
 ## Presets
 

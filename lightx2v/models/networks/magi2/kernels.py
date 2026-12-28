@@ -1102,6 +1102,13 @@ def _mh_moe_torch_fallback(
         topk_weights = F.normalize(topk_weights, p=1, dim=-1, eps=ROUTE_NORM_EPS)
     topk_weights = topk_weights * route_scale
 
+    if hygon_bf16 and reference_precision and num_heads == 1 and tokens.is_cuda and os.getenv("MAGI2_FUSED_COMBINE") == "1":
+        from lightx2v_platform.ops.moe.hygon_dcu.magi2 import try_packed_experts
+
+        result = try_packed_experts(tokens[:, 0], topk_ids[0], topk_weights[0], w13, w2, _swiglu7_interleaved_torch, swiglu7_interleaved, _combine_kernel)
+        if result is not None:
+            return result.unsqueeze(1)
+
     out = torch.zeros((num_heads, num_tokens, head_dim), dtype=torch.float32, device=tokens.device)
     for h in range(num_heads):
         h_tok = tokens[:, h, :]
@@ -2566,9 +2573,13 @@ def _run_fa_with_sinks(
     used_tokens: int,
     softmax_scale: float,
     attn_type: str,
+    query_start: int = 0,
 ) -> torch.Tensor:
     total_tokens, num_heads, head_dim = q.shape
-    used = used_tokens if 0 < used_tokens <= total_tokens else total_tokens
+    # With host-local queries only K/V span the entire sequence. Trim K/V
+    # globally and Q locally so padding never contributes to the denominator.
+    used_kv = used_tokens if 0 < used_tokens <= k.shape[0] else k.shape[0]
+    used = min(total_tokens, used_kv - query_start)
     if used <= 0:
         return q.new_zeros(total_tokens, num_heads, head_dim)
 
@@ -2576,12 +2587,12 @@ def _run_fa_with_sinks(
     if attn_type == "flash_attn_hygon_dcu":
         from lightx2v_platform.registry_factory import PLATFORM_ATTN_WEIGHT_REGISTER
 
-        result = PLATFORM_ATTN_WEIGHT_REGISTER[attn_type].apply_with_lse(q[:used], k[:used], v[:used], softmax_scale)
+        result = PLATFORM_ATTN_WEIGHT_REGISTER[attn_type].apply_with_lse(q[:used], k[:used_kv], v[:used_kv], softmax_scale)
     elif _HAS_FA3_INTERFACE and q.is_cuda and torch.cuda.get_device_capability(q.device)[0] == 9:
         out_raw, lse, *_ = _fa3_func(
             q[None, :used],
-            k[None, :used],
-            v[None, :used],
+            k[None, :used_kv],
+            v[None, :used_kv],
             softmax_scale=softmax_scale,
             causal=False,
             return_attn_probs=True,
@@ -2604,11 +2615,11 @@ def _run_fa_with_sinks(
     _warn_fa_fallback(attn_type)
     out = q.new_zeros(total_tokens, num_heads, head_dim)
     repeat = num_heads // k.shape[1]
-    k_seg = k[:used].repeat_interleave(repeat, dim=1) if repeat > 1 else k[:used]
-    v_seg = v[:used].repeat_interleave(repeat, dim=1) if repeat > 1 else v[:used]
+    k_seg = k[:used_kv].repeat_interleave(repeat, dim=1) if repeat > 1 else k[:used_kv]
+    v_seg = v[:used_kv].repeat_interleave(repeat, dim=1) if repeat > 1 else v[:used_kv]
     # Bound the reference path's score buffer for long sequences.
     k_seg, v_seg = k_seg.float(), v_seg.float()
-    query_rows = max(1, (16 * 1024 * 1024) // (num_heads * used))
+    query_rows = max(1, (16 * 1024 * 1024) // (num_heads * used_kv))
     for start in range(0, used, query_rows):
         stop = min(start + query_rows, used)
         logits = torch.einsum("qhd,khd->hqk", q[start:stop].float(), k_seg) * softmax_scale
@@ -2777,9 +2788,26 @@ def magi2_sink_attn_qkv_op(
             send = _pack_sp_heads(qkv.contiguous(), q_norm_w, k_norm_w, rope, modality_ids, num_modality, num_q, num_kv, head_dim, eps, peers)
             return _pipelined_sp_attention(send, gate, sinks_arg, used_tokens, softmax_scale, sp_group, seq_p_quant_scheme, sp_head_chunk, scale_candidates)
     exchange = _PG_EXCHANGES.get(sp_group_key)
+    kv_exchange = exchange if exchange is not None and exchange.mode == "kv" else None
+    if kv_exchange is not None:
+        # Keep Q and the attention output on their originating host. Both SP8
+        # subgroups own the same eight query heads per lane, sharing one KV head.
+        sp_group = kv_exchange.node
+        exchange = None
+    if sinks_arg is not None and (exchange is not None or kv_exchange is not None):
+        local_q = num_q // dist.get_world_size(sp_group)
+        if sinks_arg.numel() == num_q:
+            start = dist.get_rank(sp_group) * local_q
+            sinks_arg = sinks_arg.reshape(-1).narrow(0, start, local_q)
+        elif sinks_arg.numel() != local_q:
+            raise ValueError("MAGI-2 attention needs the sinks for its assigned query heads")
     q, k, v = _fused_qknorm_rope_sp_prep(qkv, q_norm_w, k_norm_w, rope, modality_ids, num_modality, num_q, num_kv, head_dim, eps, sp_group, seq_p_quant_scheme, exchange)
     if attn_type in ("flash_attn3", "flash_attn_hygon_dcu"):
-        out = _run_fa_with_sinks(q, k, v, sinks_arg, used_tokens, softmax_scale, attn_type)
+        query_start = 0
+        if kv_exchange is not None:
+            k, v = kv_exchange.gather_kv(k, v)
+            query_start = kv_exchange.host * q.shape[0]
+        out = _run_fa_with_sinks(q, k, v, sinks_arg, used_tokens, softmax_scale, attn_type, query_start)
     elif attn_type in ("sage_attn2", "sage_attn2_triton"):
         out = _run_sage_with_sinks(q, k, v, sinks_arg, used_tokens, softmax_scale, sp_group, use_triton=attn_type == "sage_attn2_triton", load_balance=sage2_load_balance)
     elif attn_type == "sage_attn2_sparse":
