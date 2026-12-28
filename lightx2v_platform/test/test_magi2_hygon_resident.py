@@ -49,13 +49,19 @@ def test_hygon_load_status_uses_cpu_store(monkeypatch, fail):
             raise local
 
     monkeypatch.setattr(shared_weight_coordinator, "coordinate_rank_local_error", exchange)
-    monkeypatch.setattr(service.dist, "all_gather_object", lambda *_: pytest.fail("GPU collective during host registration"))
-    runner = SimpleNamespace(_warmup_done=True, config={"magi2_hygon_pin_experts": True}, world_size=8, _init_parallel_groups=lambda: None, init_scheduler=lambda: None, load_model=load)
+    monkeypatch.setattr(service.dist, "all_gather_object", lambda *args, **kwargs: pytest.fail("GPU collective during host registration"))
+    runner = object.__new__(Magi2BaseRunner)
+    runner._warmup_done = True
+    runner.config = {"magi2_hygon_pin_experts": True}
+    runner.world_size = 8
+    runner._init_parallel_groups = lambda: None
+    runner.init_scheduler = lambda: None
+    runner.load_model = load
     if fail:
         with pytest.raises(RuntimeError, match="local load failure"):
-            Magi2BaseRunner.init_modules(runner)
+            runner.init_modules()
     else:
-        Magi2BaseRunner.init_modules(runner)
+        runner.init_modules()
     assert statuses == [error]
 
 

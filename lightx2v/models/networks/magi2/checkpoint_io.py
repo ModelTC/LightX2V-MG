@@ -95,7 +95,7 @@ class Magi2ExpertShard:
 
 
 class _UnpinnedCPUWeightMap(SharedWeightViewMap, MutableMapping):
-    """Mapping passed to WeightModule.load() when pin_cpu_weights=False to avoid pinning CPU tensors."""
+    """Pass file-backed or already pinned CPU tensors to WeightModule.load() without copying."""
 
     def __init__(self, data: dict[str, torch.Tensor]) -> None:
         self._data = data
@@ -571,6 +571,8 @@ def stream_magi2_units(
     materialize_expert: Callable[[torch.Tensor], torch.Tensor] | None = None,
     materialize_dense: Callable[[dict[str, torch.Tensor]], dict[str, torch.Tensor]] | None = None,
     max_workers: int = 8,
+    validate_unit: Callable[[dict[str, torch.Tensor]], None] | None = None,
+    pin_host_unit: Callable[[dict[str, torch.Tensor], ThreadPoolExecutor], None] | None = None,
 ) -> Iterator[tuple[str, dict[str, torch.Tensor] | _UnpinnedCPUWeightMap]]:
     """Stream checkpoint unit-by-unit (pre_adapter, blocks.0..N-1, post_adapter) for WeightModule.load()."""
     if mode == "official":
@@ -642,6 +644,9 @@ def stream_magi2_units(
             if mode == "preview":
                 raw = _relayout_preview_experts(raw)
 
+            if validate_unit is not None:
+                validate_unit(raw)
+
             unit_dict: dict[str, torch.Tensor] = {}
             for name in list(raw.keys()):
                 tensor = raw.pop(name)
@@ -680,8 +685,10 @@ def stream_magi2_units(
                 unit_dict[name] = tensor.to(device=unit_device, dtype=dtype)
             del raw
 
-            if unit_device.type == "cpu" and not pin_cpu:
-                if materialize_dense is not None and block_idx is not None:
+            if unit_device.type == "cpu" and (not pin_cpu or pin_host_unit is not None):
+                if pin_cpu:
+                    pin_host_unit(unit_dict, pool)
+                elif materialize_dense is not None and block_idx is not None:
                     # Pack final dtypes before modality splitting and operator transposes create views.
                     # Never copy W13/W2 a second time, including after an expert registration fallback.
                     unit_dict.update(materialize_dense({k: v for k, v in unit_dict.items() if ".moe_mlp.experts." not in k}))
