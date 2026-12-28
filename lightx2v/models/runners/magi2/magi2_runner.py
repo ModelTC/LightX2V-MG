@@ -103,6 +103,16 @@ class Magi2Runner(Magi2BaseRunner):
     def _is_video_decode_rank(self) -> bool:
         return self.is_main_process or bool(self.config.get("vae_decode_parallel", True))
 
+    def _init_parallel_groups(self) -> None:
+        super()._init_parallel_groups()
+        if self.config.get("magi2_paired_kv"):
+            from torch.distributed.device_mesh import DeviceMesh
+
+            # Rows exchange heads within a contiguous sequence partition.
+            # Columns exchange the same KV head between the two partitions.
+            ranks = dist.get_process_group_ranks(self.sp_group)
+            self.config["magi2_attn_mesh"] = DeviceMesh("cuda", torch.tensor(ranks, dtype=torch.int).view(2, -1), mesh_dim_names=("kv", "ulysses"))
+
     def init_scheduler(self) -> None:
         self.scheduler = Magi2EulerScheduler(self.config)
         if self.model is not None:
@@ -143,7 +153,7 @@ class Magi2Runner(Magi2BaseRunner):
                 device=self.device,
                 param_dtype=self.param_dtype,
                 cpu_offload=bool(self.config.get("vae_cpu_offload", True)),
-                use_compile=bool(self.config.get("use_compile", False)),
+                use_compile=bool(self.config.get("vae_use_compile", self.config.get("use_compile", False))),
                 compile_backend=str(self.config.get("compile_backend", "default")),
                 compile_options=self.config.get("compile_options"),
             )

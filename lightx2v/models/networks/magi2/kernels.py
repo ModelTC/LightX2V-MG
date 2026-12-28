@@ -18,6 +18,8 @@ from lightx2v.utils.parallel import is_main_process
 from lightx2v_platform.ops.mm import w8a8
 
 from . import sage2_dispatch
+from .metax import metax_moe_chunk_size, validate_metax_moe_inputs
+from .parallel import start_mesh_exchange
 
 try:
     from triton.experimental import gluon
@@ -1055,6 +1057,64 @@ def _ranked_projections(a, a_scale, w13, w13_scale, w2, w2_scale, blk_e, npp, y,
     )
 
 
+def _mh_moe_torch_route(
+    tokens: torch.Tensor,
+    gate: torch.Tensor,
+    expert_bias: torch.Tensor,
+    top_k: int,
+    route_scale: float,
+    route_norm: bool,
+    score_func: str,
+    num_heads: int,
+    num_experts: int,
+    *,
+    min_bmm_rows: int = 0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    num_tokens, _, head_dim = tokens.shape
+    per_head = tokens.float().transpose(0, 1)
+    gate_t = gate.view(num_heads, num_experts, head_dim).transpose(1, 2).float()
+    # used for metax_mctlass_moe to avoid BMM variation on short tails.
+    if num_tokens < min_bmm_rows:
+        per_head = F.pad(per_head, (0, 0, 0, min_bmm_rows - num_tokens))
+    logits = torch.bmm(per_head, gate_t)[:, :num_tokens]
+    scores = F.softmax(logits, dim=-1) if score_func == "softmax" else logits.sigmoid()
+    biased = scores + expert_bias.view(num_heads, 1, num_experts)
+    topk_ids = torch.topk(biased, k=top_k, dim=-1, sorted=False)[1]
+    topk_weights = scores.gather(-1, topk_ids)
+    if route_norm and top_k > 1:
+        topk_weights = F.normalize(topk_weights, p=1, dim=-1, eps=ROUTE_NORM_EPS)
+    return topk_ids, topk_weights * route_scale
+
+
+def _run_metax_mctlass_moe(
+    tokens: torch.Tensor,
+    gate: torch.Tensor,
+    expert_bias: torch.Tensor,
+    w13: torch.Tensor,
+    w2: torch.Tensor,
+    top_k: int,
+    route_scale: float,
+    route_norm: bool,
+) -> torch.Tensor:
+    from lightx2v.utils.registry_factory import FUSED_MOE_REGISTER
+
+    if "metax_mctlass_moe" not in FUSED_MOE_REGISTER:
+        raise RuntimeError("MAGI-2 metax_mctlass_moe requires PLATFORM=metax_cuda")
+    num_experts = w13.shape[0]
+    gemm = FUSED_MOE_REGISTER["metax_mctlass_moe"].get_grouped_gemm(tokens.device, num_experts)
+    out = torch.empty_like(tokens)
+    chunk_size = metax_moe_chunk_size(w13, top_k)
+    for start in range(0, tokens.shape[0], chunk_size):
+        chunk = tokens[start : start + chunk_size].contiguous()
+        # Avoid run-to-run FP32 BMM variation on short C500 tails. Only real rows reach top-k.
+        ids, weights = _mh_moe_torch_route(chunk, gate, expert_bias, top_k, route_scale, route_norm, "sigmoid", 1, num_experts, min_bmm_rows=256)
+        # Apply routing weights after the second BF16 GEMM to preserve MAGI-2's original FP32 weighted sum over the top-k experts.
+        y = gemm.run_experts(chunk[:, 0], ids[0].int(), weights[0], w13, w2, activation=swiglu7_interleaved, mul_routed_weight=False)
+        out[start : start + chunk_size, 0] = (y.float() * weights[0].unsqueeze(-1)).sum(dim=1)
+        del y
+    return out
+
+
 def _mh_moe_torch_fallback(
     tokens: torch.Tensor,
     gate: torch.Tensor,
@@ -1069,16 +1129,7 @@ def _mh_moe_torch_fallback(
     num_experts: int,
 ) -> torch.Tensor:
     num_tokens, _, head_dim = tokens.shape
-    per_head = tokens.float().transpose(0, 1)
-    gate_t = gate.view(num_heads, num_experts, head_dim).transpose(1, 2).float()
-    logits = torch.bmm(per_head, gate_t)
-    scores = F.softmax(logits, dim=-1) if score_func == "softmax" else logits.sigmoid()
-    biased = scores + expert_bias.view(num_heads, 1, num_experts)
-    topk_ids = torch.topk(biased, k=top_k, dim=-1, sorted=False)[1]
-    topk_weights = scores.gather(-1, topk_ids)
-    if route_norm and top_k > 1:
-        topk_weights = F.normalize(topk_weights, p=1, dim=-1, eps=ROUTE_NORM_EPS)
-    topk_weights = topk_weights * route_scale
+    topk_ids, topk_weights = _mh_moe_torch_route(tokens, gate, expert_bias, top_k, route_scale, route_norm, score_func, num_heads, num_experts)
 
     out = torch.zeros((num_heads, num_tokens, head_dim), dtype=torch.float32, device=tokens.device)
     for h in range(num_heads):
@@ -1130,6 +1181,7 @@ def magi2_mh_moe_ranked_op(
     w13_scale: torch.Tensor | None = None,
     w2_scale: torch.Tensor | None = None,
     activation_qmax: float | None = None,
+    moe_backend: str = "auto",
 ) -> torch.Tensor:
     head_dim = tokens.shape[2]
     inter = w13.shape[1] // 2
@@ -1151,6 +1203,9 @@ def magi2_mh_moe_ranked_op(
             raise ValueError("MAGI-2 FP8 expert weights do not match the local router shard")
         if head_dim % 128 or inter % 128:
             raise ValueError("MAGI-2 FP8 expert dimensions must be multiples of 128")
+    if moe_backend == "metax_mctlass_moe":
+        validate_metax_moe_inputs(tokens, w13, w2, top_k, score_func, num_heads, num_experts)
+        return _run_metax_mctlass_moe(tokens, gate_fp32, expert_bias, w13, w2, top_k, route_scale, route_norm)
     if tokens.is_cuda and tokens.dtype == torch.bfloat16 and score_func == "sigmoid" and magi2_moe_ranked_supported(tokens.device, head_dim, inter):
         n_tok, h_local, _ = tokens.shape
         # Keep the routing chunk size identical across dtypes to limit scratch memory.
@@ -1195,6 +1250,7 @@ def _magi2_mh_moe_ranked_fake(
     w13_scale: torch.Tensor | None = None,
     w2_scale: torch.Tensor | None = None,
     activation_qmax: float | None = None,
+    moe_backend: str = "auto",
 ) -> torch.Tensor:
     return torch.empty_like(tokens)
 
@@ -1252,6 +1308,9 @@ def magi2_ep_moe_overlapped_op(
     xq: torch.Tensor | None = None,
     xs: torch.Tensor | None = None,
     ep_chunk_size: int | None = None,
+    moe_backend: str = "auto",
+    ep_ulysses_key: int = 0,
+    ep_kv_key: int = 0,
 ) -> torch.Tensor:
     ep_group = _get_process_group(ep_group_key)
     ep_size = 1 if ep_group is None else dist.get_world_size(ep_group)
@@ -1261,7 +1320,9 @@ def magi2_ep_moe_overlapped_op(
     gate3 = get_gate_bf16x3(gate_fp32)
 
     def _routed(owned: torch.Tensor) -> torch.Tensor:
-        return magi2_mh_moe_ranked_op(owned, gate3, gate_fp32, expert_bias, w13, w2, top_k, route_scale, route_norm, score_func, local_num_heads, num_experts, w13_scale, w2_scale, activation_qmax)
+        return magi2_mh_moe_ranked_op(
+            owned, gate3, gate_fp32, expert_bias, w13, w2, top_k, route_scale, route_norm, score_func, local_num_heads, num_experts, w13_scale, w2_scale, activation_qmax, moe_backend
+        )
 
     def _merge(x: torch.Tensor) -> torch.Tensor:
         if merge_scale is not None:
@@ -1305,7 +1366,13 @@ def magi2_ep_moe_overlapped_op(
         owned = moe_in.view(num_tokens, local_num_heads, head_dim)
         return _merge(_routed(owned).reshape(num_tokens, moe_hidden)) + _shared() + _run_per_modality_shared()
 
-    from lightx2v.common.ops.attn.ulysses_a2a_quant import start_exchange
+    if ep_ulysses_key:
+        row, col = _get_process_group(ep_ulysses_key), _get_process_group(ep_kv_key)
+
+        def start_exchange(send, group, scheme, *, target=None):
+            return start_mesh_exchange(send, row, col, target=target)
+    else:
+        from lightx2v.common.ops.attn.ulysses_a2a_quant import start_exchange
 
     # Decode return traffic directly into token-major slices, ready for merge.
     heads = moe_in.view(num_tokens, ep_size, local_num_heads, head_dim)
@@ -1378,6 +1445,9 @@ def _magi2_ep_moe_overlapped_fake(
     xq: torch.Tensor | None = None,
     xs: torch.Tensor | None = None,
     ep_chunk_size: int | None = None,
+    moe_backend: str = "auto",
+    ep_ulysses_key: int = 0,
+    ep_kv_key: int = 0,
 ) -> torch.Tensor:
     return torch.empty_like(h_norm)
 
@@ -2679,6 +2749,52 @@ def _pipelined_sp_attention(send, gate, sinks, used_tokens, scale, group, scheme
     return _gate_received(result, gate.contiguous())
 
 
+@lru_cache(maxsize=1)
+def get_magi2_metax_flash_attn2():
+    from lightx2v.utils.registry_factory import ATTN_WEIGHT_REGISTER
+
+    if "metax_flash_attn2" not in ATTN_WEIGHT_REGISTER:
+        raise RuntimeError("MAGI-2 metax_flash_attn2 requires PLATFORM=metax_cuda")
+    return ATTN_WEIGHT_REGISTER["metax_flash_attn2"]()
+
+
+def _run_metax_fa2_with_sinks(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    sinks_local: torch.Tensor | None,
+    used_tokens: int,
+    softmax_scale: float,
+    kv_group: dist.ProcessGroup | None,
+) -> torch.Tensor:
+    rows, heads, dim = q.shape
+    start = 0
+    if kv_group is not None:
+        # Gather before trimming: even a fully padded partition must participate.
+        start = dist.get_rank(kv_group) * rows
+        packed = torch.stack((k, v), dim=1)
+        full = _get_staging_buffer(("attn_kv", id(kv_group)), (2 * rows, *packed.shape[1:]), k.dtype, k.device)
+        dist.all_gather_into_tensor(full, packed, group=kv_group)
+        k, v = full.unbind(dim=1)
+
+    used_kv = used_tokens if 0 < used_tokens <= k.shape[0] else k.shape[0]
+    used_q = min(rows, max(0, used_kv - start))
+    if used_q == 0:
+        return torch.zeros_like(q)
+
+    out, lse = get_magi2_metax_flash_attn2().apply_with_lse(q[:used_q], k[:used_kv], v[:used_kv], softmax_scale=softmax_scale)
+    out = out.view(used_q, heads, dim)
+    if sinks_local is not None:
+        scale = torch.sigmoid(lse.float() - sinks_local.float())
+        out = (out.float() * scale.unsqueeze(-1)).to(q.dtype)
+    if used_q == rows:
+        return out
+    result = torch.empty_like(q)
+    result[:used_q].copy_(out)
+    result[used_q:].zero_()
+    return result
+
+
 @torch.library.custom_op("lightx2v::magi2_sink_attn_qkv", mutates_args=())
 def magi2_sink_attn_qkv_op(
     qkv: torch.Tensor,
@@ -2703,6 +2819,7 @@ def magi2_sink_attn_qkv_op(
     sage2_load_balance: bool = True,
     sage2_sparsity: float = 0.8,
     sparse_blocks: torch.Tensor | None = None,
+    kv_group_key: int = 0,
 ) -> torch.Tensor:
     sp_group = _get_process_group(sp_group_key)
     sinks_arg = sinks_local if sinks_local.numel() > 0 else None
@@ -2714,6 +2831,8 @@ def magi2_sink_attn_qkv_op(
     q, k, v = _fused_qknorm_rope_sp_prep(qkv, q_norm_w, k_norm_w, rope, modality_ids, num_modality, num_q, num_kv, head_dim, eps, sp_group, seq_p_quant_scheme)
     if attn_type == "flash_attn3":
         out = _run_fa_with_sinks(q, k, v, sinks_arg, used_tokens, softmax_scale)
+    elif attn_type == "metax_flash_attn2":
+        out = _run_metax_fa2_with_sinks(q, k, v, sinks_arg, used_tokens, softmax_scale, _get_process_group(kv_group_key))
     elif attn_type in ("sage_attn2", "sage_attn2_triton"):
         out = _run_sage_with_sinks(q, k, v, sinks_arg, used_tokens, softmax_scale, sp_group, use_triton=attn_type == "sage_attn2_triton", load_balance=sage2_load_balance)
     elif attn_type == "sage_attn2_sparse":
@@ -2753,6 +2872,7 @@ def _magi2_sink_attn_qkv_fake(
     sage2_load_balance: bool = True,
     sage2_sparsity: float = 0.8,
     sparse_blocks: torch.Tensor | None = None,
+    kv_group_key: int = 0,
 ) -> torch.Tensor:
     return qkv.new_empty((qkv.shape[0], num_q * head_dim))
 

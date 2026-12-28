@@ -19,6 +19,7 @@ from lightx2v.models.networks.magi2.checkpoint_io import (
     Magi2ExpertShard,
     stream_magi2_units,
 )
+from lightx2v.models.networks.magi2.dense_sharding import DenseShardManager
 from lightx2v.models.networks.magi2.kernels import clear_magi2_runtime_caches
 from lightx2v.models.networks.magi2.weights.common import expand_modality_weights
 from lightx2v.utils.memory import maybe_empty_cache
@@ -137,6 +138,9 @@ class Magi2BaseModel(BaseTransformerModel):
         self._on_gpu: bool = False
         self.transformer_infer = None
         self._plan_residency(initially_on_cpu=initially_on_cpu)
+        if config.get("dense_weight_sharding") and (self._loader_mode != "official" or param_dtype != torch.bfloat16 or lora_path is not None):
+            raise ValueError("dense_weight_sharding supports official BF16 MAGI-2 without LoRA")
+        self.dense_shards = DenseShardManager.from_config(config, self.sp_group)
 
         self._init_infer_class()
         self._init_weights(weight_dict=weight_dict)
@@ -222,6 +226,7 @@ class Magi2BaseModel(BaseTransformerModel):
             self.arch_config,
             resident_block_indices=self.resident_block_indices,
         )
+        self.transformer_weights.dense_shards = self.dense_shards
         self.post_weight = self.post_weight_class(self.config)
 
     def _init_weights_impl(self, weight_dict=None) -> None:
@@ -231,6 +236,8 @@ class Magi2BaseModel(BaseTransformerModel):
             self._load_from_weight_dict(weight_dict)
         else:
             self._load_from_checkpoint_streaming()
+        if self.dense_shards is not None:
+            self.dense_shards.prepare()
 
         if self.config.get("lora_mode", "merge") in ("separate", "consumer") and self.lora_path is not None:
             self._register_lora(self.lora_path, self.lora_strength)
@@ -275,6 +282,8 @@ class Magi2BaseModel(BaseTransformerModel):
                 _move_weight_module_to_device(self.post_weight, self.device)
             for idx in self.resident_block_indices:
                 _move_weight_module_to_device(self.transformer_weights.blocks[idx], self.device)
+                if self.dense_shards is not None:
+                    self.dense_shards.shard(idx, self.transformer_weights.blocks[idx])
 
     def _load_contiguous_streamed_block(
         self,
@@ -367,6 +376,8 @@ class Magi2BaseModel(BaseTransformerModel):
                         if block_idx == main_template and self.transformer_weights.offload_main_block_cuda_buffers is not None:
                             self.transformer_weights.offload_main_block_cuda_buffers.load(unit_dict)
                     self.transformer_weights.blocks[block_idx].load(unit_dict)
+                    if self.dense_shards is not None and block_idx in self.resident_block_indices:
+                        self.dense_shards.shard(block_idx, self.transformer_weights.blocks[block_idx])
             del unit_dict
 
         if self.cpu_offload_block_contiguous:
@@ -440,6 +451,8 @@ class Magi2BaseModel(BaseTransformerModel):
         clear_magi2_runtime_caches()
         if self.transformer_infer is not None:
             self.transformer_infer.close()
+        if self.dense_shards is not None:
+            self.dense_shards.close()
         self.close_numa_cpu_weights()
         self.close_shared_cpu_weights()
 

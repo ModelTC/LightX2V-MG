@@ -20,7 +20,7 @@ def _require_path(path: str, label: str) -> str:
 
 def configure_expert_parallelism(config: dict, seq_p_size: int, moe_num_heads: int) -> None:
     quant_keys = ("seq_p_quant_scheme", "ep_quant_scheme")
-    for key in ("ep_size", "overlap_ep", "ep_chunk_size", "sp_head_chunk", *quant_keys):
+    for key in ("ep_size", "overlap_ep", "ep_use_attn_mesh", "ep_chunk_size", "sp_head_chunk", *quant_keys):
         if key in config:
             raise ValueError(f"Move {key} to parallel.{key} in the MAGI-2 configuration")
 
@@ -36,7 +36,7 @@ def configure_expert_parallelism(config: dict, seq_p_size: int, moe_num_heads: i
         raise ValueError("parallel.ep_chunk_size must be positive")
 
     ep_size = int(parallel.get("ep_size", seq_p_size))
-    if ep_size < 1 or seq_p_size % ep_size != 0 or moe_num_heads % ep_size != 0:
+    if seq_p_size < 1 or ep_size < 1 or seq_p_size % ep_size != 0 or moe_num_heads % ep_size != 0:
         raise ValueError(f"parallel.ep_size ({ep_size}) must divide parallel.seq_p_size ({seq_p_size}) and moe_num_heads ({moe_num_heads})")
     parallel["ep_size"] = ep_size
     parallel.setdefault("overlap_ep", True)
@@ -51,6 +51,7 @@ def load_config(deployment_config: dict) -> dict:
     import torch.distributed as dist
 
     from lightx2v.models.networks.magi2.checkpoint_io import resolve_magi2_arch_config
+    from lightx2v.models.networks.magi2.metax import validate_metax
 
     model_path = deployment_config.get("model_path")
     if not model_path:
@@ -99,9 +100,12 @@ def load_config(deployment_config: dict) -> dict:
         if config.get("compile_options", {}).get("triton.cudagraphs"):
             raise ValueError("Disable Inductor CUDA graphs when capturing MAGI-2 offload slots")
         config["use_cuda_graph"] = True  # Configure NCCL graph support before group initialization.
-    attention_backends = ("flash_attn3", "sage_attn2", "sage_attn2_triton", "sage_attn2_sparse", "flashinfer_nvfp4")
+    attention_backends = ("flash_attn3", "sage_attn2", "sage_attn2_triton", "sage_attn2_sparse", "flashinfer_nvfp4", "metax_flash_attn2")
     if config["attn_type"] not in attention_backends:
         raise ValueError(f"MAGI-2 attn_type must be one of {attention_backends}, got {config['attn_type']!r}")
+
+    if config.get("moe_backend", "auto") not in ("auto", "metax_mctlass_moe"):
+        raise ValueError("MAGI-2 moe_backend must be 'auto' or 'metax_mctlass_moe'")
 
     if not isinstance(config["sage2_load_balance"], bool):
         raise ValueError("MAGI-2 sage2_load_balance must be a boolean")
@@ -188,8 +192,11 @@ def load_config(deployment_config: dict) -> dict:
         raise ValueError("MAGI-2 sage_attn2_sparse requires parallel.seq_p_size=8")
 
     configure_expert_parallelism(config, seq_p_size, arch.moe_num_heads)
-    if arch.num_attention_heads % seq_p_size != 0 or arch.num_query_groups % seq_p_size != 0:
-        raise ValueError(f"MAGI-2 seq_p_size ({seq_p_size}) must divide num_attention_heads ({arch.num_attention_heads}) and num_query_groups ({arch.num_query_groups})")
+    config["magi2_paired_kv"] = validate_metax(config, arch, seq_p_size)
+    # Paired KV splits heads within each Ulysses group (8 ranks for SP16) while the full SP group shards the sequence.
+    ulysses_size = seq_p_size // 2 if config["magi2_paired_kv"] else seq_p_size
+    if arch.num_attention_heads % ulysses_size or arch.num_query_groups % ulysses_size:
+        raise ValueError(f"MAGI-2 Ulysses size ({ulysses_size}) must divide num_attention_heads ({arch.num_attention_heads}) and num_query_groups ({arch.num_query_groups})")
 
     chunk = parallel.get("sp_head_chunk", 0)
     if type(chunk) is not int or chunk < 0 or (chunk and (seq_p_size != arch.num_query_groups or arch.num_attention_heads % (seq_p_size * chunk))):
