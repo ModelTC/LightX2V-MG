@@ -183,10 +183,14 @@ def _run_rainfusion_with_sinks(
     with ``softmax_lse_flag=1`` so the per-head learnable sink is applied as
     ``out * sigmoid(lse - sink_logit)``.  ``precision`` selects BF16/FP16 BSA,
     the FP8 path (Hadamard-rotated Q/K + block-quantized E4M3 Q/K/V with FP32
-    dequant scales), or ``"mix"`` for EQBSA QMode1 (per-block INT8 Q/K +
+    dequant scales), ``"mix"`` for EQBSA QMode1 (per-block INT8 Q/K +
     per-channel FP8 E4M3 V) with the per-head sink fused inside the kernel
     (``learnable_sink``, ``softmax_lse_flag=0``, no LSE writeback or external
-    sigmoid rescale).  Runtime/layout failures fall back to dense attention
+    sigmoid rescale), or ``"mxfp4"`` for EQBSA QMode2 (FP4 E2M1 Q/K/V with
+    E8M0 group-32 scales and the per-channel V level-0 scale).  QMode2 keeps
+    the 80% block sparsity but CANNOT keep the sink (no ``learnableSink``
+    input, no LSE writeback), so it is rejected when the checkpoint provides
+    attention sinks.  Runtime/layout failures fall back to dense attention
     with the same sinks.
     """
     total_tokens, num_heads, head_dim = q.shape
@@ -197,7 +201,7 @@ def _run_rainfusion_with_sinks(
         return out
 
     precision = str(precision).lower()
-    if precision not in ("bf16", "fp16", "fp8", "mix"):
+    if precision not in ("bf16", "fp16", "fp8", "mix", "mxfp4"):
         raise ValueError(f"Unsupported MAGI-2 RainFusion precision: {precision!r}")
     if q.device.type != "npu" or head_dim != 128 or block_size != 128:
         _warn_rainfusion_fallback(f"requires NPU with head_dim=128 and pool_size=128 (got device={q.device.type}, head_dim={head_dim}, pool_size={block_size})")
@@ -222,6 +226,18 @@ def _run_rainfusion_with_sinks(
         sink_logit = sinks_f.reshape(-1)
         if sink_logit.numel() != num_heads:
             raise ValueError(f"attention sinks must provide one logit per query head ({num_heads}), got shape {tuple(sinks_local.shape)}")
+
+    if precision == "mxfp4" and sink_logit is not None:
+        # EagleQBSA qmode2 (MXFP4) exposes no ``learnableSink`` input and writes
+        # no softmax LSE, so the per-head attention sink can neither be fused
+        # into the kernel nor applied outside it.  Refuse loudly instead of
+        # silently dropping a core MAGI-2 structure.
+        raise ValueError(
+            "precision='mxfp4' (EagleQBSA qmode2) cannot preserve the per-head attention sink: "
+            "the kernel has no learnableSink input and writes no softmax LSE. "
+            "Use precision='mix' (EQBSA QMode1, sink fused into the kernel) to keep the sink, "
+            "or drop the sink explicitly to trade it for MXFP4 attention."
+        )
 
     try:
         import torch_npu  # noqa: F401  # Registers Ascend NPU custom ops.
@@ -306,6 +322,52 @@ def _run_rainfusion_with_sinks(
             if sink_logit is not None:
                 eqbsa_kwargs["learnable_sink"] = sink_logit.contiguous()
             out_bn, _ = torch.ops.mindiesd.eagle_quant_block_sparse_attention(**eqbsa_kwargs)
+            out[:used] = out_bn.transpose(1, 2)[0].index_select(0, inverse).to(q.dtype)
+            return out
+        if precision == "mxfp4":
+            # EagleQBSA QMode2: FP4 E2M1 Q/K (along the head dim) and FP4 E2M1
+            # V (along the sequence dim) with E8M0 group-32 scales, plus the
+            # per-channel V level-0 scale.  The 80% block sparsity is kept, but
+            # the per-head sink is NOT (qmode2 has no learnableSink input and
+            # writes no LSE) -- callers are rejected earlier when a sink exists.
+            from mindiesd.layers.flash_attn.sparse_flash_attn_rf_v3 import (
+                _eagle_qbsa_mxfp4_quant_qkv,
+                _get_rot_matrices,
+            )
+
+            q_rot, k_rot = _get_rot_matrices(q.device, q.dtype, head_dim)
+            q_q, k_q, v_q, q_scales, k_scales, v_scales, v_level0 = _eagle_qbsa_mxfp4_quant_qkv(
+                q_rf,
+                k_rf,
+                v_rf,
+                q_rot,
+                k_rot,
+                layout="BSND",
+            )
+            del q_rf, k_rf, v_rf
+            out_bn, _ = torch.ops.mindiesd.eagle_quant_block_sparse_attention(
+                query=q_q,
+                key=k_q,
+                value=v_q,
+                block_sparse_mask=mask.view(torch.int8),
+                block_shape=[block_size, block_size],
+                q_input_layout="BNSD",
+                kv_input_layout="BNSD",
+                num_key_value_heads=num_kv,
+                scale_value=softmax_scale,
+                inner_precise=inner_precise,
+                softmax_lse_flag=0,
+                actual_seq_lengths=[used],
+                actual_seq_lengths_kv=[used],
+                query_dtype_scale=q_scales,
+                key_dtype_scale=k_scales,
+                value_dtype_scale=v_scales,
+                value_scale=v_level0,
+                query_dtype=torch_npu.float4_e2m1fn_x2,
+                key_dtype=torch_npu.float4_e2m1fn_x2,
+                value_dtype=torch_npu.float4_e2m1fn_x2,
+                output_dtype=torch.bfloat16,
+            )
             out[:used] = out_bn.transpose(1, 2)[0].index_select(0, inverse).to(q.dtype)
             return out
         if precision == "fp8":
